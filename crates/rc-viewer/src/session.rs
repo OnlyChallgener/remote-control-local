@@ -1137,6 +1137,10 @@ impl Drop for AbortOnDrop {
 
 struct ConnTasks {
     first_video: FirstVideo,
+    decode_fault_rx: mpsc::UnboundedReceiver<(u32, u32)>,
+    // Consent and a paused host are not decoder failures; background state comes
+    // directly from the latest app lifecycle watch.
+    decode_inhibited: Arc<AtomicBool>,
     out_tx: mpsc::UnboundedSender<Msg>,
     rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
     delivery_rx: mpsc::UnboundedReceiver<DeliverySnapshot>,
@@ -1501,7 +1505,11 @@ fn spawn_conn_tasks(
     let audio = audio_tx.clone();
     let first_video = FirstVideo::default();
     let mut first = Some(first_video.received.clone());
-    let video = tokio::spawn(video_rx::run(
+    let (decode_fault_tx, decode_fault_rx) = mpsc::unbounded_channel();
+    let decode_inhibited = Arc::new(AtomicBool::new(false));
+    let hold = decode_inhibited.clone();
+    let visibility = away.clone();
+    let receive_video = video_rx::run_with_decode_outcome(
         conn.clone(),
         out_tx.clone(),
         Some(rx_ev_rx),
@@ -1548,7 +1556,13 @@ fn spawn_conn_tasks(
                 });
             }
         },
-    ));
+        move || hold.load(Ordering::Acquire) || *visibility.borrow(),
+    );
+    // The result belongs to this reader only. A new connection replaces this receiver,
+    // so an old reader cannot close a successfully reconnected session.
+    let video = tokio::spawn(async move {
+        if let Some(fault) = receive_video.await { let _ = decode_fault_tx.send(fault); }
+    });
 
     let audio_gen = audio_runtime.generation();
     let uni_tasks = tokio::spawn(accept_uni_loop(
@@ -1565,6 +1579,8 @@ fn spawn_conn_tasks(
 
     ConnTasks {
         first_video,
+        decode_fault_rx,
+        decode_inhibited,
         out_tx,
         rx_ev_tx,
         delivery_rx,
@@ -1790,6 +1806,7 @@ async fn run_session(
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
             Delivery(DeliverySnapshot),
+            DecoderStalled(u32, u32),
             RefereeTick,
             CodecFallback,
             Watch,
@@ -1806,6 +1823,7 @@ async fn run_session(
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
             Some(snap) = tasks.delivery_rx.recv() => LoopEvent::Delivery(snap),
+            Some((epoch, frame)) = tasks.decode_fault_rx.recv() => LoopEvent::DecoderStalled(epoch, frame),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
@@ -1822,6 +1840,7 @@ async fn run_session(
             }
             ev => ev,
         };
+        let was_inhibited = consent || paused;
         let was_inbound = matches!(&ev, LoopEvent::Inbound(Some(_)));
         if was_inbound {
             last_heard = tokio::time::Instant::now();
@@ -1833,6 +1852,20 @@ async fn run_session(
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported.load(Ordering::Relaxed) => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
+                let _ = tasks.rx_ev_tx.send(RxEvent::OutputDemandChanged);
+            }
+            LoopEvent::DecoderStalled(epoch, frame) => {
+                tracing::warn!(epoch, frame, "hardware decoder produced no recovery picture");
+                tasks.abort_all();
+                frame_q.close();
+                let _ = writer_tx.send(None);
+                finish_decode_stall(
+                    cancel.load(Ordering::Acquire),
+                    || conn.close(0u32.into(), b"viewer-decode-no-output"),
+                    |reason| cb.on_session_state(token, "error", reason),
+                );
+                line.close().await;
+                return; // terminal for this attempt: no redial loop or generic status overwrite
             }
             LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
                 let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch(None));
@@ -2243,6 +2276,10 @@ async fn run_session(
             },
         }
 
+        if was_inhibited != (consent || paused) {
+            tasks.decode_inhibited.store(consent || paused, Ordering::Release);
+            let _ = tasks.rx_ev_tx.send(RxEvent::OutputDemandChanged);
+        }
         if was_inbound {
             let want = last_heard + silence_limit(live, consent);
             if want < silence.deadline() || silence.deadline() <= last_heard {
@@ -2352,6 +2389,15 @@ async fn run_session(
         cb.on_session_state(token, "disconnected", &reason);
     }
     line.close().await;
+}
+
+/// Close the exact failed transport first: this releases the host's gated sender even
+/// for a static desktop. The UI already exits fullscreen on Error and offers reconnect.
+fn finish_decode_stall(cancelled: bool, close: impl FnOnce(), notify: impl FnOnce(&str)) {
+    close();
+    if !cancelled {
+        notify(tr("视频解码未输出画面，请重新连接。", "Video decoding produced no picture. Please reconnect."));
+    }
 }
 
 // The UI keeps the same session token. A healthy new host may never send a clear hint
@@ -2896,6 +2942,20 @@ mod tests {
         assert_eq!(px(&out, 2)[3], 185);
         assert_eq!(px(&out, 4)[3], 185);
         assert_eq!(px(&out, 6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn decoder_stall_closes_failed_link_before_visible_error_and_respects_cancel() {
+        use std::cell::RefCell;
+        let effects = RefCell::new(Vec::new());
+        finish_decode_stall(false, || effects.borrow_mut().push("close"), |message| {
+            assert!(!message.is_empty());
+            effects.borrow_mut().push("error");
+        });
+        assert_eq!(*effects.borrow(), ["close", "error"]);
+        effects.borrow_mut().clear();
+        finish_decode_stall(true, || effects.borrow_mut().push("close"), |_| panic!("cancelled session surfaced stale error"));
+        assert_eq!(*effects.borrow(), ["close"]);
     }
 
     #[test]

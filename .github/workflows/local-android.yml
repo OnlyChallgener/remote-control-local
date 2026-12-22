@@ -62,7 +62,9 @@ jobs:
         run: |
           set -euo pipefail
           apk="apps/rc-android/app/build/outputs/apk/localDist/remote-control-localDist.apk"
-          test -s apps/rc-android/app/build/outputs/mapping/localDist/mapping.txt
+          mapping="apps/rc-android/app/build/outputs/mapping/localDist/mapping.txt"
+          test -s "$mapping"
+          python3 tools/labremote_android_release.py jni --apk "$apk" --mapping "$mapping"
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
@@ -110,7 +112,8 @@ jobs:
           # with the same private LOCAL keystore before installation for upgrade continuity.
           mkdir -p dist
           cp "$apk" dist/remote-control-local-arm64-ci.apk
-          (cd dist && sha256sum remote-control-local-arm64-ci.apk > SHA256SUMS.txt)
+          cp "$mapping" dist/localDist-mapping.txt
+          (cd dist && sha256sum remote-control-local-arm64-ci.apk localDist-mapping.txt > SHA256SUMS.txt)
 
       - name: Upload build artifact (not a release)
         uses: actions/upload-artifact@v4
@@ -119,6 +122,7 @@ jobs:
           path: |
             dist/remote-control-local-arm64-ci.apk
             dist/SHA256SUMS.txt
+            dist/localDist-mapping.txt
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

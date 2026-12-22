@@ -532,8 +532,80 @@ pub(super) async fn stats_loop(
     bail!("unreachable")
 }
 
+// No last Stats/Info from a retiring reader can raise the replacement's
+// demand or extend its control-health window.
+struct RefereeHealth { last_heard: Instant, demand_bps: u64 }
+
+pub(super) struct RefereeControl {
+    ack: mpsc::UnboundedSender<(u32, bool)>,
+    max_bps: u64,
+    health: Arc<Mutex<RefereeHealth>>,
+}
+
+impl RefereeControl {
+    pub(super) fn observe(&mut self, message: &Msg, now: Instant) {
+        let mut health = self.health.lock().unwrap();
+        health.last_heard = now;
+        match message {
+            Msg::Info { streaming, .. } => self.max_bps = u64::from(streaming.max_kbps) * 1000,
+            Msg::Stats(s) => health.demand_bps = rc_net::referee::effective_demanded_bps(
+                s.kbps, s.rate_kbps, s.skipped_pm, self.max_bps,
+            ),
+            Msg::PathEpochAck { epoch, ok } => { let _ = self.ack.send((*epoch, *ok)); }
+            _ => {}
+        }
+    }
+}
+
+/// One channel pair per *connection attempt*, never per window. A late reader
+/// cannot reach its replacement, even when both arbiters start at epoch 1.
+pub(super) struct RefereeInbox {
+    conn_id: usize,
+    health: Arc<Mutex<RefereeHealth>>,
+    ack: mpsc::UnboundedReceiver<(u32, bool)>,
+    delivery: mpsc::UnboundedReceiver<rc_net::referee::DeliverySnapshot>,
+    // Bind both sides of the async nomination to the same writer/video reader.
+    ctrl: mpsc::UnboundedSender<Msg>,
+    media: mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>,
+}
+
+impl RefereeInbox {
+    pub(super) fn for_connection(
+        conn_id: usize,
+        ctrl: mpsc::UnboundedSender<Msg>,
+        media: mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>,
+    ) -> (RefereeControl, mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>, Self) {
+        let (ack_tx, ack) = mpsc::unbounded_channel();
+        let (delivery_tx, delivery) = mpsc::unbounded_channel();
+        let health = Arc::new(Mutex::new(RefereeHealth { last_heard: Instant::now(), demand_bps: 0 }));
+        let control = RefereeControl { ack: ack_tx, max_bps: 0, health: health.clone() };
+        (control, delivery_tx, Self { conn_id, health, ack, delivery, ctrl, media })
+    }
+
+    fn active(&self, active_id: usize, reconnecting: bool) -> bool {
+        self.conn_id == active_id && !reconnecting
+    }
+
+    fn nominate(&self, epoch: u32, path_id: u32) {
+        let _ = self.media.send(rc_viewer::video_rx::RxEvent::ExpectPathEpoch(u64::from(epoch)));
+        let _ = self.ctrl.send(Msg::PathEpoch { epoch, path_id });
+    }
+
+    fn acknowledge(&self, referee: &mut rc_net::referee::PathReferee, now: Instant, epoch: u32, ok: bool)
+        -> rc_net::referee::RefereeDecision {
+        let decision = referee.on_nomination_ack(now, epoch, ok);
+        if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
+            let _ = self.media.send(rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
+        } else if !ok && referee.trial_path().is_none() {
+            log!("path_referee: host rejected non-trial nomination epoch={epoch}");
+        }
+        decision
+    }
+}
+
 async fn apply_referee_decision(
-    sh: &Shared,
+    inbox: &RefereeInbox,
+    ep: &Endpoint,
     conn: &Connection,
     prev_active: u32,
     decision: rc_net::referee::RefereeDecision,
@@ -546,10 +618,10 @@ async fn apply_referee_decision(
         | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
             let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
                 .then(|| iroh::endpoint::PathId::from(prev_active));
-            let ep = sh.active_ep.lock().unwrap().endpoint.clone();
             let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
-            send_rx_event(sh, rc_viewer::video_rx::RxEvent::ExpectPathEpoch(u64::from(epoch)));
-            let _ = sh.ctrl.send(Msg::PathEpoch { epoch, path_id });
+            // A reconnect can win while awaiting the endpoint. Both sends still go
+            // only to the retired connection (or fail after its receivers drop).
+            inbox.nominate(epoch, path_id);
             log!(
                 "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
                 decision,
@@ -573,8 +645,9 @@ async fn apply_referee_decision(
 
 pub(super) async fn referee_loop(
     sh: Arc<Shared>,
-    mut delivery_rx: mpsc::UnboundedReceiver<rc_net::referee::DeliverySnapshot>,
-    mut ack_rx: mpsc::UnboundedReceiver<(u32, bool)>,
+    conn: Connection,
+    ep: Endpoint,
+    mut inbox: RefereeInbox,
     primary_relays: Vec<RelayUrl>,
 ) {
     enum RefereeInput {
@@ -583,56 +656,43 @@ pub(super) async fn referee_loop(
         Tick,
     }
 
-    let initial_conn = sh.active_conn.lock().unwrap().clone();
-    let mut last_conn_id = initial_conn.stable_id();
-    let mut referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&initial_conn));
+    if inbox.conn_id != conn.stable_id() { return; }
+    let mut referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&conn));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.tick().await;
     loop {
         let input = tokio::select! {
-            ev = delivery_rx.recv() => match ev {
+            _ = conn.closed() => return,
+            ev = inbox.delivery.recv() => match ev {
                 Some(snap) => RefereeInput::Delivery(snap),
                 None => return,
             },
-            ev = ack_rx.recv() => match ev {
+            ev = inbox.ack.recv() => match ev {
                 Some((epoch, ok)) => RefereeInput::Ack(epoch, ok),
                 None => return,
             },
             _ = tick.tick() => RefereeInput::Tick,
         };
         if sh.quit.load(Ordering::Relaxed) { return; }
-        let conn = sh.active_conn.lock().unwrap().clone();
-        let conn_id = conn.stable_id();
-        if conn_id != last_conn_id {
-            last_conn_id = conn_id;
-            referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&conn));
-        }
-        if sh.reconnecting.load(Ordering::Relaxed) || conn.close_reason().is_some() {
-            continue;
+        let active_id = sh.active_conn.lock().unwrap().stable_id();
+        if !inbox.active(active_id, sh.reconnecting.load(Ordering::Acquire)) || conn.close_reason().is_some() {
+            return;
         }
         let prev_active = referee.active_path();
         let now = Instant::now();
         let decision = match input {
             RefereeInput::Delivery(mut snap) => {
-                snap.control_ok = sh.last_heard.lock().unwrap().elapsed() < Duration::from_secs(2);
+                snap.control_ok = now.saturating_duration_since(inbox.health.lock().unwrap().last_heard) < Duration::from_secs(2);
                 referee.on_delivery(now, snap)
             }
-            RefereeInput::Ack(epoch, ok) => {
-                let decision = referee.on_nomination_ack(now, epoch, ok);
-                if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
-                    send_rx_event(&sh, rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
-                } else if !ok && referee.trial_path().is_none() {
-                    log!("path_referee: host rejected non-trial nomination epoch={epoch}");
-                }
-                decision
-            }
+            RefereeInput::Ack(epoch, ok) => inbox.acknowledge(&mut referee, now, epoch, ok),
             RefereeInput::Tick => {
                 let candidates = rc_net::referee::candidates_from_conn_with_route(
                     &conn,
                     &primary_relays,
                     |sa| net::egress_kind(sa) == rc_net::select::EgressKind::PhysicalOnLink,
                 );
-                let demanded_bps = sh.demanded_bps.load(Ordering::Relaxed);
+                let demanded_bps = inbox.health.lock().unwrap().demand_bps;
                 let active = !sh.paused.load(Ordering::Relaxed)
                     && !sh.waiting.load(Ordering::Relaxed)
                     && demanded_bps > 0;
@@ -640,7 +700,7 @@ pub(super) async fn referee_loop(
                 referee.tick(now, &candidates, demand)
             }
         };
-        apply_referee_decision(&sh, &conn, prev_active, decision).await;
+        apply_referee_decision(&inbox, &ep, &conn, prev_active, decision).await;
     }
 }
 
@@ -808,6 +868,81 @@ async fn script_line(sh: &Shared, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_isolates_delayed_ack_nack_delivery_and_in_flight_nomination() {
+        use rc_net::referee::DeliverySnapshot;
+        use rc_viewer::video_rx::RxEvent;
+        let (old_ctrl, mut old_wire) = mpsc::unbounded_channel();
+        let (old_media, mut old_video) = mpsc::unbounded_channel();
+        let (mut old_ctl, old_delivery, old) = RefereeInbox::for_connection(11, old_ctrl, old_media);
+        let (new_ctrl, mut new_wire) = mpsc::unbounded_channel();
+        let (new_media, mut new_video) = mpsc::unbounded_channel();
+        let (mut new_ctl, new_delivery, mut new) = RefereeInbox::for_connection(12, new_ctrl, new_media);
+        let snap = DeliverySnapshot { path_epoch: 1, offered_bytes: 50, rx_bytes: 40, valid_frames: 4,
+            offered_frames: 5, span: Duration::from_millis(500), control_ok: true };
+        // The old sender races handoff: data enqueued before abort but read afterward.
+        let handoff = new.health.lock().unwrap().last_heard;
+        let later = handoff + Duration::from_secs(3);
+        old_ctl.observe(&Msg::PathEpochAck { epoch: 1, ok: true }, later);
+        old_ctl.observe(&Msg::PathEpochAck { epoch: 1, ok: false }, later);
+        old_ctl.observe(&Msg::Stats(HostStats { kbps: 1000, rate_kbps: 1000, ..Default::default() }), later);
+        assert_eq!(new.health.lock().unwrap().last_heard, handoff);
+        assert_eq!(new.health.lock().unwrap().demand_bps, 0);
+        assert!(old.health.lock().unwrap().demand_bps > 0);
+        old_delivery.send(snap).unwrap();
+        assert!(!old.active(12, false));
+        assert!(!new.active(12, true));
+        assert!(new.active(12, false));
+        // An await that completed *after* the replacement became active can only
+        // write the retired transport/video channels. Nothing can reach the new ones.
+        old.nominate(1, 77);
+        assert!(matches!(old_wire.try_recv(), Ok(Msg::PathEpoch { epoch: 1, path_id: 77 })));
+        assert!(matches!(old_video.try_recv(), Ok(RxEvent::ExpectPathEpoch(1))));
+        assert!(new.ack.try_recv().is_err() && new.delivery.try_recv().is_err());
+        assert!(new_wire.try_recv().is_err() && new_video.try_recv().is_err());
+        drop(old);
+        assert!(old_ctl.ack.is_closed() && old_delivery.send(snap).is_err());
+        // The new attempt can legitimately use the same epoch.
+        new_ctl.observe(&Msg::PathEpochAck { epoch: 1, ok: true }, later);
+        assert_eq!(new.health.lock().unwrap().last_heard, later);
+        new_delivery.send(snap).unwrap();
+        assert_eq!(new.ack.try_recv().unwrap(), (1, true));
+        assert_eq!(new.delivery.try_recv().unwrap(), snap);
+        new.nominate(1, 88);
+        assert!(matches!(new_wire.try_recv(), Ok(Msg::PathEpoch { epoch: 1, path_id: 88 })));
+        assert!(matches!(new_video.try_recv(), Ok(RxEvent::ExpectPathEpoch(1))));
+    }
+
+    #[test]
+    fn current_connection_accepts_real_ack_but_not_nack_or_unmatched_epoch() {
+        use rc_net::referee::{ActiveDemand, PathCandidate, PathReferee, PathTier, RefereeDecision};
+        use rc_viewer::video_rx::RxEvent;
+        for ok in [false, true] {
+            let (ctrl, _wire) = mpsc::unbounded_channel();
+            let (media, mut video) = mpsc::unbounded_channel();
+            let (mut control, _delivery, mut inbox) = RefereeInbox::for_connection(22, ctrl, media);
+            let mut referee = PathReferee::new(1);
+            let now = Instant::now();
+            let paths = [PathCandidate { id: 2, tier: PathTier::Direct, alive: true, verified: true,
+                rtt: Duration::from_millis(5) }];
+            let nomination = referee.tick(now, &paths, ActiveDemand { demanded_bps: 0, active: false });
+            assert!(matches!(nomination, RefereeDecision::Failover { epoch: 1, path_id: 2, .. }));
+            // An unmatched positive ACK is not allowed to open the media epoch.
+            inbox.acknowledge(&mut referee, now, 7, true);
+            assert!(video.try_recv().is_err());
+            control.observe(&Msg::PathEpochAck { epoch: 1, ok }, now);
+            let (epoch, ok) = inbox.ack.try_recv().unwrap();
+            inbox.acknowledge(&mut referee, now, epoch, ok);
+            if ok {
+                assert_eq!((referee.active_path(), referee.active_epoch()), (2, 1));
+                assert!(matches!(video.try_recv(), Ok(RxEvent::PathEpoch(1))));
+            } else {
+                assert_eq!((referee.active_path(), referee.active_epoch()), (1, 0));
+                assert!(video.try_recv().is_err());
+            }
+        }
+    }
     use net::PathKind;
 
     #[test]

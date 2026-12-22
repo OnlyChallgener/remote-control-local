@@ -54,7 +54,9 @@ enum Phase {
     #[default]
     Start,
     Waiting,
-    Decoding { frame: u32, received: Instant, retry_at: Option<Instant> },
+    Decoding { frame: u32, received: Instant, retry_at: Option<Instant>, async_watch: bool },
+    OutputHeld { frame: u32, received: Instant },
+    OutputFailed { frame: u32 },
     Playing { next: u32 },
 }
 
@@ -63,6 +65,7 @@ pub struct Reorder {
     epoch: u32,
     empty_key_streak: u8,
     async_retries: u8,
+    output_held: bool,
     phase: Phase,
     pending: BTreeMap<u32, Delivered>,
     gap_since: Option<Instant>,
@@ -142,19 +145,54 @@ impl Reorder {
         if !header.key || !matches!((h.codec, header.hevc, header.yuv444), (0, false, false) | (1, true, false) | (2, true, true)) {
             return None;
         }
-        self.phase = Phase::Decoding { frame: h.frame, received: now, retry_at: None };
+        self.phase = Phase::Decoding { frame: h.frame, received: now, retry_at: None, async_watch: false };
         Some(Delivered { recovery_key: true, epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
     }
 
     /// Only a pending recovery picture gets a watchdog. Normal datagram keys, stale readers'
     /// pictures, and duplicate arms cannot allocate timers or postpone the deadline.
     pub fn watch_key_output(&mut self, epoch: u32, frame: u32, now: Instant) {
-        if let Phase::Decoding { frame: expected, retry_at, .. } = &mut self.phase
+        if let Phase::Decoding { frame: expected, received, retry_at, async_watch } = &mut self.phase
             && epoch == self.epoch && frame == *expected && retry_at.is_none()
-            && self.async_retries < MAX_ASYNC_KEY_RETRIES
         {
-            *retry_at = Some(now + ASYNC_KEY_WAIT * (1 << self.async_retries));
-            self.async_retries += 1;
+            if self.output_held {
+                self.phase = Phase::OutputHeld { frame, received: *received };
+            } else {
+                *async_watch = true;
+                // The final attempt still gets time to render. Expiry of that attempt
+                // is a local session error, never another NeedKey or a guessed KeyReady.
+                let scale = if self.async_retries == MAX_ASYNC_KEY_RETRIES { 1 } else { 1 << self.async_retries };
+                *retry_at = Some(now + ASYNC_KEY_WAIT * scale);
+            }
+        }
+    }
+
+    /// Only an intentionally suspended/asleep viewer may wait without a deadline.
+    /// Resuming a held picture asks for one fresh key; redundant resume notifications are inert.
+    pub fn set_async_output_held(&mut self, held: bool) -> Option<Msg> {
+        self.output_held = held;
+        match self.phase {
+            Phase::Decoding { frame, received, async_watch: true, .. } if held => {
+                self.phase = Phase::OutputHeld { frame, received };
+                None
+            }
+            Phase::OutputHeld { .. } if !held => {
+                self.async_retries = 0;
+                Some(self.request_key())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn final_output_due(&self, now: Instant) -> bool {
+        matches!(self.phase, Phase::Decoding { async_watch: true, retry_at: Some(due), .. }
+            if self.async_retries == MAX_ASYNC_KEY_RETRIES && due <= now)
+    }
+
+    pub fn failed_output(&self) -> Option<(u32, u32)> {
+        match self.phase {
+            Phase::OutputFailed { frame } => Some((self.epoch, frame)),
+            _ => None,
         }
     }
 
@@ -171,7 +209,7 @@ impl Reorder {
 
     /// Call only when the decoder actually outputs the keyframe image.
     pub fn key_decoded(&mut self, epoch: u32, frame: u32) -> Option<Msg> {
-        let Phase::Decoding { frame: expected, received, .. } = self.phase else { return None };
+        let (Phase::Decoding { frame: expected, received, .. } | Phase::OutputHeld { frame: expected, received }) = self.phase else { return None };
         if epoch != self.epoch || frame != expected {
             return None;
         }
@@ -301,8 +339,16 @@ impl Reorder {
         if matches!(self.phase, Phase::Start) {
             return Some(self.request_key());
         }
-        if let Phase::Decoding { retry_at, .. } = self.phase {
-            return retry_at.is_some_and(|due| now >= due).then(|| self.request_key());
+        if let Phase::Decoding { frame, async_watch, retry_at, .. } = self.phase {
+            if !retry_at.is_some_and(|due| now >= due) { return None; }
+            if async_watch {
+                if self.async_retries == MAX_ASYNC_KEY_RETRIES {
+                    self.phase = Phase::OutputFailed { frame };
+                    return None;
+                }
+                self.async_retries += 1;
+            }
+            return Some(self.request_key());
         }
         let n = self.next()?;
         let gap = self.gap_since.is_some_and(|t| now.duration_since(t) > self.waits(n).0);
@@ -357,9 +403,8 @@ mod tests {
         out.iter().map(|d| d.frame).collect()
     }
 
-    #[test]
-    fn async_key_output_deadlines_are_exact_and_terminate() {
-        let mut now = Instant::now();
+    fn final_async_attempt(t: Instant) -> (Reorder, Instant) {
+        let mut now = t;
         let mut r = Reorder::default();
         assert_eq!(r.tick(now), need(1));
         for e in 1..=4 {
@@ -375,9 +420,47 @@ mod tests {
             assert_eq!(r.tick(now), need(e + 1));
             assert_eq!(r.key_decoded(e, 7), None);
         }
-        assert_eq!(r.next_deadline(now), None, "dead decoder does not request forever");
-        assert_eq!(r.key_decoded(4, 7), ready(4, 7), "a genuinely late current output is usable");
+        (r, now + ASYNC_KEY_WAIT)
+    }
+
+    #[test]
+    fn async_key_output_deadlines_are_exact_and_terminate() {
+        let (mut r, final_due) = final_async_attempt(Instant::now());
+        assert_eq!(r.next_deadline(final_due), Some(final_due));
+        assert!(!r.final_output_due(final_due - Duration::from_nanos(1)));
+        assert!(r.final_output_due(final_due));
+        assert_eq!(r.tick(final_due), None);
+        assert_eq!(r.failed_output(), Some((4, 7)), "caller must close this attempt and report failure");
+        assert_eq!(r.key_decoded(4, 7), None, "late output cannot resurrect a failed connection");
+        assert_eq!(r.tick(final_due + ASYNC_KEY_WAIT), None);
+        assert_eq!(r.key_requests, 4);
+    }
+
+    #[test]
+    fn last_real_output_cancels_failure_and_only_matches_once() {
+        let (mut r, due) = final_async_attempt(Instant::now());
+        assert_eq!(r.key_decoded(3, 7), None);
+        assert_eq!(r.key_decoded(4, 8), None);
+        assert_eq!(r.key_decoded(4, 7), ready(4, 7));
         assert_eq!(r.key_decoded(4, 7), None);
+        assert_eq!(r.tick(due), None);
+        assert_eq!(r.failed_output(), None);
+        assert_eq!(r.next(), Some(8));
+    }
+
+    #[test]
+    fn suspended_decoder_does_not_fail_and_foreground_gets_one_new_budget() {
+        let (mut r, due) = final_async_attempt(Instant::now());
+        assert_eq!(r.set_async_output_held(true), None);
+        assert_eq!(r.next_deadline(due), None);
+        assert_eq!(r.tick(due + ASYNC_KEY_WAIT), None);
+        assert_eq!(r.failed_output(), None);
+        assert_eq!(r.set_async_output_held(false), need(5));
+        assert_eq!(r.set_async_output_held(false), None);
+        assert_eq!(r.key_decoded(4, 7), None);
+        receive(&mut r, frame(5, 7, true, due)).unwrap();
+        r.watch_key_output(5, 7, due);
+        assert_eq!(r.tick(due + ASYNC_KEY_WAIT), need(6));
     }
 
     #[test]

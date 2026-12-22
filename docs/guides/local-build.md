@@ -5,7 +5,7 @@ The fork has a separate, compile-time **local** distribution. Runtime environmen
 ## Version and identity
 
 - LabRemote / 极客远程 starts at **v0.1.0**. The private release metadata lives in `local-build.properties`: `version=0.1.0` is used for Android versionName, peer announcements and Windows file/product strings. Explorer's numeric file/product versions are `0.1.0.0`. The independent `serial=3` is Android versionCode: increase it on every distributed build, never reset it when rebasing. The two earlier private builds used serial 1 and 2. Public versionCode/versioning is unchanged.
-- `upstream=1.3.7-rc.1` is an informational release comparison. `upstreamCommit=e7be06a358fe2986bb018523671a744a26aca073` records the source baseline; do not replace the fork's independent version with that release number. Keep upstream author/license/source attribution.
+- `upstream=1.3.7-rc.1` is an informational release comparison. `upstreamCommit=e7be06a358fe2986bb018523671a744a26aca073` records the upstream source used: the 17 changed files were verified against upstream Git blobs before being applied to the local baseline. This is a patch integration, not upstream Git ancestry; do not replace the fork's independent version with that release number. Keep upstream author/license/source attribution.
 - Only `RC_DISTRIBUTION=local` enables the profile. `RC_BUILD_VERSION` may be omitted; if set it must agree with the profile. Never pass a local version to an upstream build. Default/upstream builds retain their update checks and signed package/install verification. No protocol version change.
 - The local Android Debug and optimized localDist builds share the ID `com.rc.android.local.debug`, separate from both the daily official app and the upstream Debug app. Official Release is disabled under the local profile. Use localDist for distribution: it inherits release R8 shrinking, resource shrinking and DEX compression, is not debuggable, and uses the LabRemote launcher mark and localized name. Ordinary Debug remains available for development and unit tests. Keep the same private local signing key for in-place upgrades; do not re-sign the official package. Android data/permissions are separate. The Windows EXE is for a separate folder: do **not** overwrite an existing official EXE or change its service registration. This change does not isolate the Windows service, IPC or user-data directory; avoid running both channels together on the same Windows profile.
 
@@ -27,7 +27,21 @@ gradle -p apps/rc-android :app:assembleLocalDist
 if ($LASTEXITCODE -ne 0) { throw 'Local APK build failed' }
 cargo build --release --locked -p remote-control --bin remote-control
 ```
-CI uploads only the optimized APK and its SHA-256 checksum. The hosted runner signs with a temporary debug key; re-sign on the desktop **before installing** with the same private local key used for the existing local installation. The CI checksum is not the checksum of the re-signed APK.
+CI uploads an optimized **staging** APK, the matching localDist R8 mapping and checksums as private artifacts. Do not publish that mapping or install the CI APK over a personal release. Before uploading, CI checks the mapping **and the defined methods in all packaged DEX files**: the concrete callback must still expose the original and ticketed key-frame methods with their exact JNI descriptors, the other cached Rust callbacks must remain callable, and the acknowledgement must still be a native method on the original JNI class. A name in a string table or call site is insufficient.
+
+### Final local release gate (Python 3.11+, JDK 17, Android build-tools 35)
+
+On the owner's computer, extract the artifact from the trusted private CI run for this exact source. Supply the last **locally signed** APK as the baseline, never the CI artifact. From the repo root (PowerShell):
+
+```powershell
+$staged = 'C:\build\staging\remote-control-local-arm64-ci.apk'
+$mapping = 'C:\build\staging\localDist-mapping.txt'
+$previous = 'releases/1.3.7-local.1/RemoteControl-1.3.7-local.1-arm64.apk'
+$tools = Join-Path $env:ANDROID_HOME 'build-tools/35.0.0'
+python tools/labremote_android_release.py release --staged $staged --mapping $mapping --previous $previous --build-tools $tools --keystore '<existing private local keystore path>' --dest 'releases/v0.1.0'
+```
+
+Only the local Android SDK signer opens the existing keystore. It prompts privately; never put its password in a command or in CI. An already locally signed candidate can be verified/promoted by replacing `--keystore ...` with `--signed '<candidate.apk>'`; omit `--dest` to verify without copying. The gate independently verifies the baseline's pinned public signing certificate and the candidate's matching certificate, fixed package ID, expected release version, a strictly increasing versionCode, ZIP alignment, and complete APK payload equivalence to the tested staging file. Failure publishes nothing. The final APK has its own checksum; do not reuse the CI checksum.
 
 Gradle local packaging checks that the bundled JNI is ARM64 and built for the same local version. A Java/JVM test does **not** prove native packaging, signing, installation or real-device acceptance.
 

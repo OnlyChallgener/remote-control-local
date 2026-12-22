@@ -1691,14 +1691,26 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
         o
     };
 
-    let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
-    let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
-    let host2_node = rt.block_on(Node::start(make_opts(&host2_dir))).unwrap();
+    let start_node = |dir: &Path| rt.block_on(net::ISOLATED_ENROLL_TEST_NODE.scope((), Node::start(make_opts(dir)))).unwrap();
+    let bound_addr = |n: &Node| {
+        let sockets = n.sh.ep().bound_sockets();
+        assert_eq!(sockets.len(), 1, "enroll fixture needs exactly one bound socket: {sockets:?}");
+        let a = sockets[0];
+        assert_eq!(a.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert_ne!(a.port(), 0, "fixture must use the OS-assigned port");
+        a
+    };
+    let ctrl_node = start_node(&ctrl_dir);
+    let host1_node = start_node(&host1_dir);
+    let host2_node = start_node(&host2_dir);
     let ctrl_id = ctrl_node.sh.me;
     let host1_id = host1_node.sh.me;
     let host2_id = host2_node.sh.me;
-    let bound = ctrl_node.sh.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("IPv4 test socket");
-    let ctrl_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+    let ctrl_addr = bound_addr(&ctrl_node);
+    let host1_addr = bound_addr(&host1_node);
+    let host2_addr = bound_addr(&host2_node);
+    assert!(ctrl_id != host1_id && ctrl_id != host2_id && host1_id != host2_id, "fixture identities must differ");
+    assert!(ctrl_addr != host1_addr && ctrl_addr != host2_addr && host1_addr != host2_addr, "fixture listeners must differ");
 
     // Controller issues a max_devices=1 batch code while lobby_open == false.
     let reply = ctrl_node.request("batch-code\t24\t1");
@@ -1729,12 +1741,21 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
         let st = host1_node.sh.st.lock().unwrap();
         assert!(st.store.get(&ctrl_id).is_none());
         assert_eq!(st.pending_enrolls.code(&ctrl_id).unwrap().addrs, vec![ctrl_addr]);
+        let (actual, relays) = host1_node.sh.dial_plan(&st, &ctrl_id, 0);
+        assert_eq!(actual, vec![ctrl_addr], "queued fixture must dial the controller's actual socket");
+        assert!(relays.is_empty(), "enroll fixture must not depend on a relay");
     }
     rt.block_on(host1_node.stop());
     drop(host1_node);
-    assert!(crate::batch::pending_path(&host1_dir.join("device.key")).exists());
+    // Check the persisted target before resuming: the restarted peer is allowed
+    // to finish enrollment immediately and clear the pending record.
+    let persisted = crate::batch::PendingEnrolls::load(&crate::batch::pending_path(&host1_dir.join("device.key")));
+    assert_eq!(persisted.code(&ctrl_id).expect("queued controller after stop").addrs, vec![ctrl_addr]);
     live::NO_DIAL.lock().unwrap().remove(&host1_id);
-    let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
+    let host1_node = start_node(&host1_dir);
+    assert_eq!(host1_node.sh.me, host1_id, "pending enrollment must resume with the same device identity");
+    let resumed_addr = bound_addr(&host1_node);
+    assert!(resumed_addr != ctrl_addr && resumed_addr != host2_addr, "restarted listener must not shadow either peer");
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let enrolled = {

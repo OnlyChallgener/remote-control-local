@@ -59,9 +59,10 @@ pub(super) fn show(tray: HWND, batch: &crate::files::progress::SavedBatch) -> bo
         ..Default::default()
     };
     unsafe { RegisterClassW(&class) };
+    let popup_title = windows::core::HSTRING::from(crate::release::display_name());
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            CLASS, w!("Remote Control"), WS_POPUP, work.left + 1, work.top + 1, 1, 1,
+            CLASS, &popup_title, WS_POPUP, work.left + 1, work.top + 1, 1, 1,
             None, None, Some(module.into()), None)
     }) else { return false };
     let s = scale(hwnd);

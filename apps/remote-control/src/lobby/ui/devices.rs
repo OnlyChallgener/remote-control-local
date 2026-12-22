@@ -1496,8 +1496,8 @@ impl App {
             }
             self.toast(Tone::Ok, tr("已复制同一枚文字连接码（未重复生成）", "Copied the exact same text code"));
         } else if act_copy_img {
-            let caption = tr("Remote Control · 扫码连接", "Remote Control · Scan to Connect");
-            let img = matrix.to_share_image(caption);
+            let caption = format!("{} · {}", crate::release::display_name(), tr("扫码连接", "Scan to Connect"));
+            let img = matrix.to_share_image(&caption);
             match crate::clipboard::copy_image(self.hwnd, &img) {
                 Ok(()) => {
                     if let Some(q) = &mut self.qr {

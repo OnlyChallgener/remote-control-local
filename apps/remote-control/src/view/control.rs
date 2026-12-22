@@ -117,6 +117,7 @@ pub(super) fn spawn_ctrl_read(
     mut recv: RecvStream,
     clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
+    mut referee_ctl: super::stats::RefereeControl,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
 ) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
@@ -146,7 +147,9 @@ pub(super) fn spawn_ctrl_read(
     let task = rt.spawn(crate::session_log::task(async move {
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
-            *sh.last_heard.lock().unwrap() = Instant::now();
+            let now = Instant::now();
+            *sh.last_heard.lock().unwrap() = now;
+            referee_ctl.observe(&m, now);
             // A reopened capture can have the same size on another desktop.
             // Only visible host-local positions are moves; hiding the overlay
             // in response to our own input must not defeat click deduplication.
@@ -166,23 +169,11 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
-                    sh.max_bps.store(u64::from(s.max_kbps).saturating_mul(1000), Ordering::Relaxed);
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => {
-                    let max_bps = sh.max_bps.load(Ordering::Relaxed);
-                    let demand = rc_net::referee::effective_demanded_bps(
-                        s.kbps,
-                        s.rate_kbps,
-                        s.skipped_pm,
-                        max_bps,
-                    );
-                    sh.demanded_bps.store(demand, Ordering::Relaxed);
                     *sh.host.lock().unwrap() = Some(s);
-                }
-                Msg::PathEpochAck { epoch, ok } => {
-                    let _ = sh.path_ack_tx.send((epoch, ok));
                 }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);

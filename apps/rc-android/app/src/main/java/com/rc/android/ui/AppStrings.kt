@@ -10,6 +10,9 @@ import com.rc.android.input.KbmStrings
 import com.rc.android.model.AppLanguage
 import java.util.Locale
 
+private fun appProductName(en: Boolean): String = if (!com.rc.android.BuildConfig.UPSTREAM_READ_ONLY) "Remote Control"
+    else if (en) "LabRemote" else "极客远程"
+
 @Immutable
 data class RcStrings(
     val isEn: Boolean,
@@ -390,8 +393,7 @@ data class RcStrings(
         primary -> "$monPrimary ${index + 1}"
         else -> "$monScreen ${index + 1}"
     }
-    val productName: String get() = if (!com.rc.android.BuildConfig.UPSTREAM_READ_ONLY) "Remote Control"
-        else if (isEn) "LabRemote" else "极客远程"
+    val productName: String get() = appProductName(isEn)
 
     fun monitorKind(kind: Int): String = when (kind) {
         1 -> monKindPersistent
@@ -722,7 +724,7 @@ val ZhRcStrings = RcStrings(
     scannerTitle = "扫一扫",
     scannerTorch = "手电筒",
     scannerAlignHint = "对准电脑上的连接二维码（也支持中转码）",
-    scannerInvalidCode = "这不是 Remote Control 连接码",
+    scannerInvalidCode = "这不是 ${appProductName(false)} 连接码",
     scannerRecognized = "识别成功 · 正在添加…",
     scannerPhotoPicker = "相册选图",
     scannerSwitchPaste = "手动粘贴码",
@@ -792,7 +794,7 @@ val ZhRcStrings = RcStrings(
     fsMono = "单声道",
     fsRelayOnly = "仅走中转",
     fsStatsHud = "状态浮窗",
-    fsVpnDegradeHint = "检测到系统 VPN，可在代理 App「分应用代理」中排除 Remote Control",
+    fsVpnDegradeHint = "检测到系统 VPN，可在代理 App「分应用代理」中排除 ${appProductName(false)}",
     fsReturnHub = "返回导播台",
     fsCurrentDisplay = "当前显示器",
     fsManage = "管理",
@@ -973,14 +975,14 @@ val EnRcStrings = RcStrings(
     scannerTitle = "Scan QR",
     scannerTorch = "Flashlight",
     scannerAlignHint = "Align desktop connection or relay QR code in frame",
-    scannerInvalidCode = "Not a Remote Control QR code",
+    scannerInvalidCode = "Not a ${appProductName(true)} QR code",
     scannerRecognized = "Recognized · adding…",
     scannerPhotoPicker = "Photos",
     scannerSwitchPaste = "Paste Code",
     scannerPermTitle = "Camera permission required",
     scannerPermSubtitle = "Or pick an image directly from Photos without camera access",
     scannerPermGrant = "Allow Camera",
-    scannerNoQrInPhoto = "No valid Remote Control QR code found in image",
+    scannerNoQrInPhoto = "No valid ${appProductName(true)} QR code found in image",
 
     hubAllApps = "All",
     hubEnterFullscreen = "Fullscreen",
@@ -1043,7 +1045,7 @@ val EnRcStrings = RcStrings(
     fsMono = "Mono",
     fsRelayOnly = "Relay Only",
     fsStatsHud = "Stats Overlay",
-    fsVpnDegradeHint = "System VPN active — exclude Remote Control in your proxy app's split-tunneling",
+    fsVpnDegradeHint = "System VPN active — exclude ${appProductName(true)} in your proxy app's split-tunneling",
     fsReturnHub = "Stage",
     fsCurrentDisplay = "Current Display",
     fsManage = "Manage",

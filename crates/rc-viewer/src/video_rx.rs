@@ -54,6 +54,7 @@ pub enum RxEvent {
     KeyNoOutput { epoch: u32, frame: u32 },
     /// Output-aware asynchronous decoder accepted a key for processing.
     WatchKeyOutput { epoch: u32, frame: u32 },
+    OutputDemandChanged,
     // A decoder error also invalidates a live datagram chain. A buffered
     // picture, by contrast, can still be released by the next datagram.
     DecodeFailed { epoch: u32 },
@@ -170,6 +171,16 @@ impl Pictures {
 }
 
 pub async fn run(
+    conn: Connection, ctrl: mpsc::UnboundedSender<Msg>, rx_events: Option<mpsc::UnboundedReceiver<RxEvent>>,
+    push: impl FnMut(Delivered) -> FramePush, audio: impl FnMut(Bytes), drop_shard: impl FnMut() -> bool,
+    sample: impl FnMut(Sample),
+) {
+    // Desktop decoders never arm the async mobile watchdog.
+    let _ = run_with_decode_outcome(conn, ctrl, rx_events, push, audio, drop_shard, sample, || false).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_with_decode_outcome(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
     mut rx_events: Option<mpsc::UnboundedReceiver<RxEvent>>,
@@ -177,9 +188,11 @@ pub async fn run(
     mut audio: impl FnMut(Bytes),
     mut drop_shard: impl FnMut() -> bool,
     mut sample: impl FnMut(Sample),
-) {
+    output_held: impl Fn() -> bool,
+) -> Option<(u32, u32)> {
     let mut first_idr_since = Some(Instant::now());
     let mut rx = Pictures::new();
+    let _ = rx.ro.set_async_output_held(output_held());
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut delivered = Vec::new();
@@ -194,13 +207,26 @@ pub async fn run(
         let now = Instant::now();
         let mut deadline = rx.ro.next_deadline(now);
         if deadline.is_some_and(|d| d <= now) {
+            // Activity may already have moved into the background before its control
+            // wake crossed threads. Never fail an intentionally parked viewer.
+            sync_output_demand(&mut rx, &ctrl, output_held());
+            if rx.ro.final_output_due(now) {
+                // Give receipts already queued when the last timer fired precedence. Only
+                // drain the existing snapshot; continuing producers cannot starve the timer.
+                if !drain_final_events(rx_events.as_mut(), |ev| {
+                    let live = handle_reader_event(ev, &mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, &mut sample, &output_held, now);
+                    (live, rx.ro.final_output_due(now))
+                }) { return None; }
+                sync_output_demand(&mut rx, &ctrl, output_held());
+            }
             run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
+            if let Some(stall) = rx.ro.failed_output() { return Some(stall); }
             deadline = rx.ro.next_deadline(Instant::now());
         }
         let reporting = deadline.is_some() || rx.asm.has_partials();
         tokio::select! {
             d = conn.read_datagram() => {
-                let Ok(d) = d else { return };
+                let Ok(d) = d else { return None };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
                     audio(d);
                     continue;
@@ -214,7 +240,7 @@ pub async fn run(
                 };
                 rx.push(&d, now, &mut delivered, ack, &mut sample);
                 if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
-                    return;
+                    return None;
                 }
                 if let Some((after, still)) = rx.ro.recovered.take() {
                     sample(Sample::Recovered(after, still));
@@ -231,52 +257,11 @@ pub async fn run(
                     continue;
                 };
                 let now = Instant::now();
-                match ev {
-                    RxEvent::Keyframe { header, payload } => {
-                        if let Some(d) = rx.receive_key(header, payload, now, &mut sample) {
-                            delivered.push(d);
-                            if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
-                                return;
-                            }
-                        }
-                    }
-                    RxEvent::WatchKeyOutput { epoch, frame } => rx.ro.watch_key_output(epoch, frame, now),
-                    RxEvent::KeyNoOutput { epoch, frame } => rx.ro.key_no_output(epoch, frame, now),
-                    RxEvent::KeyDecoded { epoch, frame } => {
-                        if let Some(msg) = rx.ro.key_decoded(epoch, frame) {
-                            let _ = ctrl.send(msg);
-                        }
-                        if let Some((after, still)) = rx.ro.recovered.take() {
-                            sample(Sample::Recovered(after, still));
-                        }
-                    }
-                    RxEvent::DecodeFailed { epoch } | RxEvent::InvalidFrame { epoch } => {
-                        if let Some(msg) = rx.ro.mark_need_key(epoch, now) {
-                            rx.clear_meta();
-                            let _ = ctrl.send(msg);
-                            sample(Sample::Loss { missing: None, asked: true });
-                        }
-                    }
-                    RxEvent::RestartEpoch(target_epoch) => {
-                        let epoch = target_epoch.unwrap_or_else(|| rx.ro.epoch());
-                        if let Some(msg) = rx.ro.restart_epoch(epoch) {
-                            rx.clear_meta();
-                            let _ = ctrl.send(msg);
-                            sample(Sample::Loss { missing: None, asked: true });
-                        }
-                    }
-                    RxEvent::ExpectPathEpoch(epoch) => {
-                        rx.asm.expect_path_epoch(epoch);
-                    }
-                    RxEvent::PathEpoch(epoch) => {
-                        rx.asm.set_path_epoch(epoch);
-                        let cur = rx.asm.path_epoch();
-                        rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
-                    }
-                }
+                if !handle_reader_event(ev, &mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, &mut sample, &output_held, now) { return None; }
             }
             _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
-                run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample);
+                // One deadline owner: the top of the loop first applies lifecycle
+                // transitions and drains any already-queued final acknowledgement.
             }
             _ = tick.tick(), if reporting => {
                 let now = Instant::now();
@@ -317,6 +302,82 @@ pub async fn run(
             }
         }
     }
+}
+
+// Process only the snapshot present at expiry, stopping if the deadline no longer
+// exists. Returning false preserves frame-queue shutdown as an ordinary reader exit.
+fn drain_final_events(
+    events: Option<&mut mpsc::UnboundedReceiver<RxEvent>>,
+    mut visit: impl FnMut(RxEvent) -> (bool, bool),
+) -> bool {
+    let Some(events) = events else { return true };
+    for _ in 0..events.len() {
+        let Ok(ev) = events.try_recv() else { break };
+        let (live, deadline_still_due) = visit(ev);
+        if !live { return false; }
+        if !deadline_still_due { break; }
+    }
+    true
+}
+
+fn sync_output_demand(rx: &mut Pictures, ctrl: &mpsc::UnboundedSender<Msg>, held: bool) {
+    if let Some(msg) = rx.ro.set_async_output_held(held) {
+        rx.clear_meta();
+        let _ = ctrl.send(msg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reader_event(
+    ev: RxEvent, rx: &mut Pictures, ctrl: &mpsc::UnboundedSender<Msg>, delivered: &mut Vec<Delivered>,
+    first_idr_since: &mut Option<Instant>, push: &mut impl FnMut(Delivered) -> FramePush,
+    sample: &mut impl FnMut(Sample), output_held: &impl Fn() -> bool, now: Instant,
+) -> bool {
+    match ev {
+        RxEvent::Keyframe { header, payload } => {
+            if let Some(d) = rx.receive_key(header, payload, now, sample) {
+                delivered.push(d);
+                if !deliver_frames(rx, ctrl, delivered, first_idr_since, push, now) {
+                    return false;
+                }
+            }
+        }
+        RxEvent::OutputDemandChanged => sync_output_demand(rx, ctrl, output_held()),
+        RxEvent::WatchKeyOutput { epoch, frame } => rx.ro.watch_key_output(epoch, frame, now),
+        RxEvent::KeyNoOutput { epoch, frame } => rx.ro.key_no_output(epoch, frame, now),
+        RxEvent::KeyDecoded { epoch, frame } => {
+            if let Some(msg) = rx.ro.key_decoded(epoch, frame) {
+                let _ = ctrl.send(msg);
+            }
+            if let Some((after, still)) = rx.ro.recovered.take() {
+                sample(Sample::Recovered(after, still));
+            }
+        }
+        RxEvent::DecodeFailed { epoch } | RxEvent::InvalidFrame { epoch } => {
+            if let Some(msg) = rx.ro.mark_need_key(epoch, now) {
+                rx.clear_meta();
+                let _ = ctrl.send(msg);
+                sample(Sample::Loss { missing: None, asked: true });
+            }
+        }
+        RxEvent::RestartEpoch(target_epoch) => {
+            let epoch = target_epoch.unwrap_or_else(|| rx.ro.epoch());
+            if let Some(msg) = rx.ro.restart_epoch(epoch) {
+                rx.clear_meta();
+                let _ = ctrl.send(msg);
+                sample(Sample::Loss { missing: None, asked: true });
+            }
+        }
+        RxEvent::ExpectPathEpoch(epoch) => {
+            rx.asm.expect_path_epoch(epoch);
+        }
+        RxEvent::PathEpoch(epoch) => {
+            rx.asm.set_path_epoch(epoch);
+            let cur = rx.asm.path_epoch();
+            rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
+        }
+    }
+    true
 }
 
 fn deliver_frames(
@@ -405,6 +466,39 @@ mod tests {
         assert_eq!((key.epoch, key.frame), (epoch, 10));
         assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
         epoch
+    }
+
+    #[test]
+    fn queued_last_receipt_wins_expired_timer_on_same_reader() {
+        let mut now = Instant::now();
+        let mut rx = Pictures::new();
+        let (ctrl, mut outbound) = mpsc::unbounded_channel();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut delivered = Vec::new();
+        let mut first_idr_since = None;
+        let mut push = |_| FramePush::Queued;
+        let mut sample = |_| {};
+        let mut request = rx.ro.tick(now);
+        for epoch in 1..=4 {
+            assert_eq!(request, Some(Msg::NeedKey { epoch }));
+            let (header, payload) = make_keyframe_stream(epoch, 7, &[3; 12]);
+            for ev in [RxEvent::Keyframe { header, payload }, RxEvent::WatchKeyOutput { epoch, frame: 7 }] {
+                assert!(handle_reader_event(ev, &mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, &mut sample, &|| false, now));
+            }
+            now = rx.ro.next_deadline(now).expect("output deadline");
+            if epoch != 4 { request = rx.ro.tick(now); }
+        }
+        assert!(rx.ro.final_output_due(now));
+        tx.send(RxEvent::KeyDecoded { epoch: 3, frame: 7 }).unwrap();
+        tx.send(RxEvent::KeyDecoded { epoch: 4, frame: 7 }).unwrap();
+        assert!(drain_final_events(Some(&mut events), |ev| {
+            let live = handle_reader_event(ev, &mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, &mut sample, &|| false, now);
+            (live, rx.ro.final_output_due(now))
+        }));
+        assert_eq!(rx.ro.tick(now), None);
+        assert_eq!(rx.ro.failed_output(), None);
+        assert_eq!(outbound.try_recv().unwrap(), Msg::KeyReady { epoch: 4, frame: 7 });
+        assert!(outbound.try_recv().is_err());
     }
 
     #[test]

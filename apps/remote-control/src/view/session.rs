@@ -8,7 +8,7 @@ use super::control::{
 };
 #[cfg(windows)]
 use super::decode::render_loop;
-use super::stats::{referee_loop, script_loop, stats_loop};
+use super::stats::{RefereeInbox, referee_loop, script_loop, stats_loop};
 
 fn is_blocking_hint(hint: u8) -> bool {
     !matches!(hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED)
@@ -316,8 +316,6 @@ pub(super) fn run_connected(
     if let Some(spec) = local().spec.get() {
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
-    let (path_ack_tx, path_ack_rx) = mpsc::unbounded_channel::<(u32, bool)>();
-    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<rc_net::referee::DeliverySnapshot>();
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
         caps,
@@ -343,9 +341,6 @@ pub(super) fn run_connected(
         gamepad: Mutex::default(),
         gamepad_ready: Arc::new(AtomicBool::new(false)),
         rx_events: Mutex::default(),
-        path_ack_tx,
-        max_bps: AtomicU64::new(0),
-        demanded_bps: AtomicU64::new(0),
     });
     let id = a.id.to_string();
     crate::quality::line_used(route.relay_only, !a.relay_only);
@@ -380,7 +375,7 @@ pub(super) fn run_connected(
     let mut first_stream = Some(first_stream);
     let mut handoff_deadline: Option<Instant> = None;
     let mut bound_scope = crate::popout_link::revision();
-    let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle, first_video) = loop {
+    let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle, first_video, mut referee_handle) = loop {
         let first_video = rc_viewer::session::FirstVideo::default();
         let mut open_err: Option<String> = None;
         let mut privacy_error = None;
@@ -404,7 +399,7 @@ pub(super) fn run_connected(
             Err(e) => { open_err = Some(e); None }
         };
 
-        let mut got: Option<(u32, u32, String, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
+        let mut got = None;
         if let Some((send, recv)) = streams {
             // Hello is on the wire. Neither OLE nor the playback worker is on its critical path.
             if primary && let Some(rx) = audio_rx.take() {
@@ -430,11 +425,14 @@ pub(super) fn run_connected(
                     Some(rx_ev_tx.clone()),
                 )))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+            let (referee_ctl, delivery_tx, referee_in) = RefereeInbox::for_connection(
+                conn.stable_id(), conn_ctrl_tx.clone(), rx_ev_tx.clone(),
+            );
+            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip.clone(), info_tx, referee_ctl, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
-            let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
             let v_handle = rt
                 .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx.clone(), Some((rx_ev_tx, rx_ev_rx)), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
             let asked = Instant::now();
@@ -486,7 +484,10 @@ pub(super) fn run_connected(
                         });
                     }
                     window::game_mouse::connected(true);
-                    got = Some((w, h, enc, r_handle, v_handle, u_handle));
+                    let referee_handle = rt.spawn(crate::session_log::task(referee_loop(
+                        sh.clone(), conn.clone(), route.lease.endpoint.clone(), referee_in, route.link.primary().to_vec(),
+                    ))).abort_handle();
+                    got = Some((w, h, enc, r_handle, v_handle, u_handle, referee_handle));
                 }
                 Err(fallback_why) => {
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
@@ -509,8 +510,8 @@ pub(super) fn run_connected(
             });
         }
 
-        if let Some((w, h, enc, r_h, v_h, u_h)) = got {
-            break (w, h, enc, r_h, v_h, u_h, first_video);
+        if let Some((w, h, enc, r_h, v_h, u_h, referee_h)) = got {
+            break (w, h, enc, r_h, v_h, u_h, first_video, referee_h);
         }
 
         if is_handoff_close(&conn) {
@@ -617,12 +618,7 @@ pub(super) fn run_connected(
         }));
     }
     {
-        let sh = sh.clone();
-        let primary_relays = route.link.primary().to_vec();
-        rt.spawn(crate::session_log::task(referee_loop(sh, delivery_rx, path_ack_rx, primary_relays)));
-    }
-    {
-        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset, delivery_tx) = (
+        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
             sh.clone(),
             wstate.clone(),
             clipboard.clone(),
@@ -632,7 +628,6 @@ pub(super) fn run_connected(
             counters.clone(),
             audio_tx.clone(),
             audio.as_ref().map(|(signal, _)| signal.clone()),
-            delivery_tx.clone(),
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
@@ -680,6 +675,7 @@ pub(super) fn run_connected(
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
+                        referee_handle.abort();
                         let _ = writer_tx.send(None);
                         conn.close(0u32.into(), b"route");
                         if let Err(e) = route.switch(want).await {
@@ -755,6 +751,7 @@ pub(super) fn run_connected(
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
+                        referee_handle.abort();
                         let _ = writer_tx.send(None);
                     }
                 }
@@ -918,12 +915,15 @@ pub(super) fn run_connected(
                         Some(rx_ev_tx.clone()),
                     )))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+                    let (referee_ctl, delivery_tx, referee_in) = RefereeInbox::for_connection(
+                        new_conn.stable_id(), conn_ctrl_tx.clone(), rx_ev_tx.clone(),
+                    );
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip.clone(), info_tx, referee_ctl, route.public_pause_route(&new_conn), !view_only);
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
                     let first_video = rc_viewer::session::FirstVideo::default();
-                    let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
                     let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx.clone(),
                         rx_ev_rx.take().map(|rx| (rx_ev_tx.clone(), rx)), counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
@@ -977,7 +977,7 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video, conn_ctrl_rx));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video, conn_ctrl_rx, referee_in));
                         break;
                     }
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
@@ -1012,7 +1012,7 @@ pub(super) fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video, conn_ctrl_rx)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video, conn_ctrl_rx, referee_in)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         sh.quit.store(true, Ordering::Release);
@@ -1028,7 +1028,6 @@ pub(super) fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
-                sh.demanded_bps.store(0, Ordering::Relaxed);
                 let _ = writer_tx.send(Some((new_send, lock_keys, conn_ctrl_rx)));
                 dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {
@@ -1040,6 +1039,9 @@ pub(super) fn run_connected(
                 *sh.last_heard.lock().unwrap() = Instant::now();
                 sh.silent.store(false, Ordering::SeqCst);
                 sh.reconnecting.store(false, Ordering::SeqCst);
+                referee_handle = tokio::spawn(crate::session_log::task(referee_loop(
+                    sh.clone(), new_conn.clone(), route.lease.endpoint.clone(), referee_in, route.link.primary().to_vec(),
+                ))).abort_handle();
                 sh.paused.report_connected(|line| {
                     status(line);
                     let done = match (handoff_wait, route.relay_only) {

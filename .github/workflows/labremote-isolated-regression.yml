@@ -1,7 +1,7 @@
-name: LabRemote v0.1.0 final regression
+name: LabRemote v0.1.0 audit repair regression
 "on":
   push:
-    branches: [codex/labremote-v010-ack-check-20261222]
+    branches: [codex/labremote-v010-audit-fix-20261222]
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Shared Rust regression
         run: cargo test --locked -p rc-net -p rc-proto -p rc-stream -p rc-viewer -- --test-threads=2
+      - name: Batch enrollment regression (five isolated runs)
+        shell: pwsh
+        run: |
+          for ($i=1; $i -le 5; $i++) {
+            Write-Host "Batch enrollment exact run $i/5"
+            cargo test --locked -p remote-control --bin remote-control node::handoff_tests::batch_enroll_one_way_cap_and_revoke_e2e -- --exact --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Windows complete regression on isolated runner
         if: always()
         run: cargo test --locked -p remote-control --bin remote-control -- --test-threads=2
@@ -65,4 +73,7 @@ jobs:
           cache-disabled: true
       - name: Android JVM regression and branded source resource validation
         shell: bash
-        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest :app:processLocalDistResources :app:compileLocalDistKotlin
+        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest :app:assembleLocalDist
+      - name: Validate actual minified Android APK JNI (temporary signing, no distribution)
+        shell: bash
+        run: python3 tools/labremote_android_release.py jni --apk apps/rc-android/app/build/outputs/apk/localDist/remote-control-localDist.apk --mapping apps/rc-android/app/build/outputs/mapping/localDist/mapping.txt

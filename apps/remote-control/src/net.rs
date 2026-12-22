@@ -142,9 +142,23 @@ pub async fn viewer_endpoint(
 /// Stable listener for paired LAN/VPN peers. UDP 47821 is reserved for discovery.
 const NODE_UDP_PORT: u16 = 47820;
 
+// Scope only the enroll fixture's awaited Node::start call. Tokio task locals
+// do not leak into other tests or spawned tasks on this runtime.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static ISOLATED_ENROLL_TEST_NODE: ();
+}
+
 /// The node's long-lived endpoint: lobby links, and the host side of sessions.
 pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
     let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
+    #[cfg(test)]
+    if ISOLATED_ENROLL_TEST_NODE.try_with(|_| ()).is_ok() {
+        // Keep the normal node identity, ALPN, trust and transport config; only
+        // its listener changes. Do not apply the stable production port to :0.
+        let b = b.clear_ip_transports().bind_addr("127.0.0.1:0")?;
+        return bind(b, relays.map(), true).await;
+    }
     bind(b.prefer_udp_port(NODE_UDP_PORT), relays.map(), true).await
 }
 
