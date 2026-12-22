@@ -46,7 +46,14 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     // Id 1: the windows load it by this id (theme::icon).
-    res.set_icon_with_id("assets/icon.ico", "1");
+    if local_fixed_version.is_some() {
+        println!("cargo:rerun-if-changed=assets/labremote.ico");
+        res.set_icon_with_id("assets/labremote.ico", "1");
+        res.set("ProductName", "LabRemote");
+        res.set("FileDescription", "LabRemote / 极客远程");
+    } else {
+        res.set_icon_with_id("assets/icon.ico", "1");
+    }
     res.set("ProductVersion", &version);
     res.set("FileVersion", &version);
     if let Some(fixed) = local_fixed_version {

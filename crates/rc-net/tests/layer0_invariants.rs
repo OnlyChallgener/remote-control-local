@@ -451,6 +451,7 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
                 let (hdr, body) = FrameHeader::parse(&completed.data).expect("valid frame header");
                 reorder.on_shard(completed.path_epoch as u32, completed.frame, now);
                 let delivered = rc_proto::reorder::Delivered {
+                    recovery_key: false,
                     epoch: completed.path_epoch as u32,
                     frame: completed.frame,
                     header: hdr,

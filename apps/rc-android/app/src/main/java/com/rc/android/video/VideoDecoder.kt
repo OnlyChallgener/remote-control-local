@@ -107,6 +107,7 @@ class VideoDecoder(
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
     private val onHevcInitFailed: (Long) -> Unit = {},
+    private val onKeyOutput: (Long, Long) -> Unit = { _, _ -> },
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder")
@@ -176,6 +177,8 @@ class VideoDecoder(
     // let `rc-video-out` cancel the exact matching generation once the recovery IDR renders.
     private var retry: ScheduledFuture<*>? = null
     private val recoveryPtsUs = AtomicLong(Long.MAX_VALUE)
+    private val keyOutputs = KeyOutputLedger()
+    private val localRequestsLeft = AtomicInteger(3)
     private val recoveryGen = AtomicLong(0L)
     private var clearedRecoveryGen: Long = 0L
 
@@ -214,14 +217,19 @@ class VideoDecoder(
         if (retry != null || activeSurface?.isValid != true || executor.isShutdown) return
         val remainingMs = if (lastKeyframeRequestMs == 0L) 0L
         else (MIN_KEYFRAME_REQUEST_INTERVAL_MS - (SystemClock.uptimeMillis() - lastKeyframeRequestMs)).coerceAtLeast(0L)
+        if (localRequestsLeft.get() <= 0) return
         if (remainingMs == 0L) {
+            localRequestsLeft.decrementAndGet()
             requestKeyframe()
         }
         val initialDelayMs = if (remainingMs == 0L) RECOVERY_RETRY_MS else remainingMs
         retry = executor.scheduleWithFixedDelay({
             if (activeSurface?.isValid != true) {
                 stopRecovery()
+            } else if (localRequestsLeft.get() <= 0) {
+                stopRecovery()
             } else if (retry != null) {
+                localRequestsLeft.decrementAndGet()
                 requestKeyframe()
             }
         }, initialDelayMs, RECOVERY_RETRY_MS, TimeUnit.MILLISECONDS)
@@ -295,6 +303,8 @@ class VideoDecoder(
         val wasParked = warmExpiry != null
         warmExpiry?.cancel(false)
         warmExpiry = null
+        keyOutputs.clear()
+        localRequestsLeft.set(3)
         activeSurface = surface
         val c = codec
         if (c != null) {
@@ -421,6 +431,7 @@ class VideoDecoder(
                     if (fallback != null) {
                         bindSurfaceLocked(fallback)
                     } else {
+                        keyOutputs.clear()
                         activeSurface = null
                         stopRecovery()
                         parkCodecLocked()
@@ -460,6 +471,7 @@ class VideoDecoder(
             releaseCodecLocked()
             DecodedFrameSizeLedger.clear()
             decoderToken = token
+            localRequestsLeft.set(3)
             hevcFallbackRequested = false
             awaitingH264 = false
             outputFormatWidth = 0
@@ -486,7 +498,7 @@ class VideoDecoder(
         }
     }
 
-    fun submitFrame(token: Long, codecType: Int, key: Boolean, width: Int, height: Int, data: ByteBuffer, hostUs: Long) {
+    fun submitFrame(token: Long, codecType: Int, key: Boolean, width: Int, height: Int, data: ByteBuffer, hostUs: Long, ticket: Long = 0L) {
         val size = data.remaining()
         synchronized(inputQueueLock) {
             if (token != sessionGen.get() || executor.isShutdown) return
@@ -497,7 +509,7 @@ class VideoDecoder(
                 return
             }
             val bytes = takeFrame(size).also { data.get(it, 0, size) }
-            val frame = InputFrame(token, codecType, key, width, height, bytes, size, hostUs)
+            val frame = InputFrame(token, codecType, key, width, height, bytes, size, hostUs, ticket)
             try {
                 executor.execute(frame)
                 queuedFrames++
@@ -511,13 +523,13 @@ class VideoDecoder(
 
     private inner class InputFrame(
         val token: Long, val codecType: Int, val key: Boolean, val width: Int, val height: Int,
-        val data: ByteArray, val size: Int, val hostUs: Long,
+        val data: ByteArray, val size: Int, val hostUs: Long, val ticket: Long,
     ) : Runnable {
         var recoverAfter = Long.MIN_VALUE
 
         override fun run() {
             try {
-                if (token == sessionGen.get()) submitFrameLocked(codecType, key, width, height, data, size, hostUs)
+                if (token == sessionGen.get() && token == decoderToken) submitFrameLocked(codecType, key, width, height, data, size, hostUs, ticket)
             } finally {
                 val recovery = synchronized(inputQueueLock) {
                     recycleFrame(data)
@@ -530,7 +542,12 @@ class VideoDecoder(
         }
     }
 
-    private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray, size: Int, hostUs: Long) {
+    private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray, size: Int, hostUs: Long, ticket: Long) {
+        if (ticket != 0L) stopRecovery() // Exact reader now owns the bounded no-output deadline.
+        fun recoverGap() {
+            if (ticket == 0L) waitForKeyframe() else waitingForKeyframe = true
+        }
+        if (size == 0) return
         if (codecType == 1 && hevcFallbackRequested) return
         if (codecType == 0) awaitingH264 = false
         if (key && size > 0) {
@@ -559,23 +576,23 @@ class VideoDecoder(
 
         if (needReconfig) {
             if (!key) {
-                waitForKeyframe()
+                recoverGap()
                 return
             }
             if (!createCodecLocked(codecType, width, height, surface)) {
-                waitForKeyframe()
+                recoverGap()
                 return
             }
         } else if (sizeChanged && key) {
             configuredWidth = width
             configuredHeight = height
         } else if (sizeChanged && !key) {
-            waitForKeyframe()
+            recoverGap()
             return
         }
 
         if (waitingForKeyframe && !key) {
-            waitForKeyframe()
+            recoverGap()
             return
         }
 
@@ -585,7 +602,7 @@ class VideoDecoder(
             if (inIdx < 0) {
                 // Input buffers saturated: dropping a P-frame breaks reference chain,
                 // so enter periodic keyframe recovery instead of corrupting up to a 60 s GOP.
-                waitForKeyframe()
+                recoverGap()
                 return
             }
             val inBuf = checkNotNull(c.getInputBuffer(inIdx))
@@ -610,6 +627,7 @@ class VideoDecoder(
                             lastKeySubmittedMs = SystemClock.uptimeMillis()
                             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
                             prepareFrameQueuedLocked(true, ptsUs)
+                            keyOutputs.record(ptsUs, ticket)
                             c2.queueInputBuffer(inIdx2, 0, size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                             finishFrameQueuedLocked()
                             return
@@ -617,7 +635,7 @@ class VideoDecoder(
                         c2.queueInputBuffer(inIdx2, 0, 0, 0L, 0)
                     }
                 }
-                waitForKeyframe()
+                recoverGap()
                 return
             }
             inBuf.put(data, 0, size)
@@ -632,6 +650,7 @@ class VideoDecoder(
             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
             val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             prepareFrameQueuedLocked(key, ptsUs)
+            if (ticket != 0L) keyOutputs.record(ptsUs, ticket)
             c.queueInputBuffer(inIdx, 0, size, ptsUs, flags)
             finishFrameQueuedLocked()
 
@@ -645,12 +664,12 @@ class VideoDecoder(
                 minDecoderTier = activeDecoderTier + 1
                 Log.w(TAG, "No output after $stalledInputs frames on tier $activeDecoderTier; escalating to tier $minDecoderTier")
                 releaseCodecLocked()
-                waitForKeyframe()
+                recoverGap()
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Decode error, resetting codec: ${e.message}")
             releaseCodecLocked()
-            waitForKeyframe()
+            recoverGap()
         }
     }
 
@@ -979,13 +998,19 @@ class VideoDecoder(
                         c.releaseOutputBuffer(outIdx, false)
                         return
                     }
+                    val image = outBufferInfo.size > 0 &&
+                        (outBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                        activeSurface?.isValid == true
                     c.releaseOutputBuffer(outIdx, true)
+                    val ticket = if (image) keyOutputs.take(outBufferInfo.presentationTimeUs) else null
+                    if (ticket != null && token == sessionGen.get()) onKeyOutput(token, ticket)
+                    if (image && localRequestsLeft.get() != 3) localRequestsLeft.set(3)
                     inputsWithoutOutput.set(0)
                     val gen = recoveryGen.get()
                     val targetPts = recoveryPtsUs.get()
-                    if (gen != clearedRecoveryGen &&
+                    if (image && gen != clearedRecoveryGen &&
                         targetPts != Long.MAX_VALUE &&
-                        outBufferInfo.presentationTimeUs >= targetPts
+                        outBufferInfo.presentationTimeUs == targetPts
                     ) {
                         clearedRecoveryGen = gen
                         runCatching {
@@ -1040,6 +1065,7 @@ class VideoDecoder(
         warmExpiry?.cancel(false)
         warmExpiry = null
         pauseOutputLocked()
+        keyOutputs.clear()
         val c = codec
         codec = null
         configuredCodec = -1

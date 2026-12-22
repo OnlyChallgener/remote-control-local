@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@android:color/white" />
+    <!-- Keep the entire LR mark inside the adaptive launcher's central safe area. -->
+    <foreground>
+        <inset android:drawable="@drawable/labremote_logo" android:inset="19.444%" />
+    </foreground>
+</adaptive-icon>

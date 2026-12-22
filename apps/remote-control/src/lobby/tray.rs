@@ -263,9 +263,9 @@ fn show_queued_shell(hwnd: HWND) {
     let next = q.take(BALLOON_BUSY.get());
     SHELL_QUEUE.set(q);
     match next {
-        Some(WM_TRAY_TEXT) => notify(hwnd, "Remote Control", crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view.")),
+        Some(WM_TRAY_TEXT) => notify(hwnd, crate::release::display_name(), crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view.")),
         Some(WM_TRAY_HINT) if !TOLD.swap(true, Ordering::SeqCst) => notify(hwnd,
-            crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
+            &format!("{}{}", crate::release::display_name(), crate::i18n::tr("还在运行", " is still running")),
             crate::i18n::tr("点这里的图标打开窗口，右键可以退出", "Click this icon to open the window, or right-click to quit")),
         _ => {}
     }
@@ -376,7 +376,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(icon.0);
         }
     }
-    let tip: Vec<u16> = "Remote Control".encode_utf16().collect();
+    let tip: Vec<u16> = crate::release::display_name().encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }

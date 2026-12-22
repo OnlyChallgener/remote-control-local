@@ -21,15 +21,18 @@ pub fn configure(supported: bool) -> (Option<u64>, String) {
     let mut fixed_version = None;
     let version = if local {
         let v = value("version");
-        let (core, serial) = v.split_once("-local.").expect("invalid local version");
-        let components: Vec<u16> = core.split('.').chain(std::iter::once(serial))
+        let serial = value("serial");
+        let serial_code: u32 = serial.parse().expect("invalid local build serial");
+        assert!(serial == serial_code.to_string() && (1..=2_100_000_000).contains(&serial_code), "invalid Android versionCode");
+        let components: Vec<u16> = v.split('.')
             .map(|s| {
                 let n: u16 = s.parse().expect("local version components must fit Windows 16-bit version words");
                 assert!(s == n.to_string(), "non-canonical local version component");
                 n
             }).collect();
-        assert!(components.len() == 4 && components[3] > 0, "expected X.Y.Z-local.N (N >= 1)");
-        fixed_version = Some(components.into_iter().fold(0_u64, |version, n| (version << 16) | u64::from(n)));
+        assert!(components.len() == 3, "expected X.Y.Z");
+        fixed_version = Some(components.into_iter().chain(std::iter::once(0)).fold(0_u64, |version, n| (version << 16) | u64::from(n)));
+        println!("cargo:rustc-env=RC_LOCAL_BUILD_SERIAL={serial}");
         assert!(requested.as_deref().is_none_or(|r| r == v), "RC_BUILD_VERSION disagrees with local-build.properties");
         println!("cargo:rustc-cfg=rc_local_build");
         v.to_owned()

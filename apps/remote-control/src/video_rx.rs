@@ -310,6 +310,7 @@ mod tests {
 
     fn mk_frame(frame: u32, key: bool) -> Delivered {
         Delivered {
+            recovery_key: false,
             epoch: 0,
             header: FrameHeader {
                 key,

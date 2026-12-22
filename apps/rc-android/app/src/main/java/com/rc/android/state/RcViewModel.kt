@@ -864,6 +864,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     val decoder = VideoDecoder(
         sessionGen = sessionGen,
+        onKeyOutput = { token, ticket -> RcNative.nativeKeyOutput(token, ticket) },
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
         onOutputSizeChanged = { token, width, height ->
             mainHandler.post {
@@ -3075,6 +3076,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
             }
         }
+    }
+
+    // Optional JNI method; old libraries keep calling onVideoFrame. A ticket belongs
+    // only to this key and is never attached to a cached/replayed picture.
+    fun onKeyVideoFrame(sessionToken: Long, codec: Int, width: Int, height: Int, hostUs: Long, data: ByteBuffer, ticket: Long) {
+        if (sessionGen.get() != sessionToken) return
+        decoder.submitFrame(sessionToken, codec, true, width, height, data, hostUs, ticket)
     }
 
     override fun onVideoFrame(

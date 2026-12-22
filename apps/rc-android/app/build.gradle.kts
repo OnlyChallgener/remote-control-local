@@ -41,6 +41,9 @@ val requestedVersion = providers.environmentVariable("RC_BUILD_VERSION").orNull
     ?.takeIf { it.isNotEmpty() }
 val appVersionName = if (localBuild) {
     profile.getProperty("version").also {
+        require(it.split('.').size == 3 && it.split('.').all { part ->
+            part.toIntOrNull()?.let { n -> n in 0..65_535 && part == n.toString() } == true
+        }) { "Expected canonical local version X.Y.Z" }
         require(requestedVersion == null || requestedVersion == it) { "RC_BUILD_VERSION disagrees with local-build.properties" }
     }
 } else (requestedVersion ?: "0.1.0").also {
@@ -62,9 +65,9 @@ fun upstreamVersionCode(version: String): Int = version.substringBefore('+').let
 
 val upstreamBaseCode = upstreamVersionCode(profile.getProperty("upstream"))
 val appVersionCode = if (localBuild) {
-    Regex("""[0-9]+\.[0-9]+\.[0-9]+-local\.([1-9][0-9]*)""").matchEntire(appVersionName)
-        ?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..65_535 }
-        ?: error("Invalid local version/serial")
+    val serial = profile.getProperty("serial", "")
+    serial.toIntOrNull()?.takeIf { it in 1..2_100_000_000 && it.toString() == serial }
+        ?: error("Invalid independent local build serial")
 } else upstreamVersionCode(appVersionName)
 
 // Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
@@ -138,6 +141,12 @@ android {
         }
     }
 
+    if (localBuild) {
+        // Both private variants intentionally use the same launcher assets/label.
+        // The upstream debug source set and its Dev label remain unchanged.
+        sourceSets.getByName("debug").res.setSrcDirs(listOf("src/localDist/res"))
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -184,6 +193,7 @@ if (localBuild) {
     tasks.matching { it.name in setOf("mergeDebugNativeLibs", "mergeLocalDistNativeLibs") }.configureEach {
         val jni = project.layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/librc_android.so").asFile
         inputs.property("localNativeVersion", appVersionName)
+        inputs.property("localNativeSerial", appVersionCode)
         inputs.files(jni)
         doFirst {
             require(jni.isFile) { "Missing arm64 librc_android.so: build local JNI with cargo ndk first" }
@@ -193,7 +203,7 @@ if (localBuild) {
                 image[5] == 1.toByte() && image[18] == 0xb7.toByte() && image[19] == 0.toByte()) {
                 "Local JNI must be an AArch64 ELF64 library"
             }
-            require(image.toString(Charsets.ISO_8859_1).contains("rc-local-jni:${appVersionName}\u0000")) {
+            require(image.toString(Charsets.ISO_8859_1).contains("rc-local-jni:${appVersionName}:${appVersionCode}\u0000")) {
                 "Native/app versions differ: rebuild JNI in the same local build environment"
             }
         }

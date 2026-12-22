@@ -1759,7 +1759,7 @@ private fun AboutRow(
     }
 
     SettingsRow(
-        title = "Remote Control",
+        title = s.productName,
         subtitle = subtitle,
         subtitleColor = if (phase is UpdatePhase.Failed) c.redText else c.label2,
         onClick = onOpenReleaseNotes,

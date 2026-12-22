@@ -80,6 +80,9 @@ object RcNative {
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
+    // Optional output-aware callbacks are detected on the actual VM object, not required
+    // on legacy NativeCallback implementations. This method is never used with zero tickets.
+    external fun nativeKeyOutput(sessionToken: Long, ticket: Long)
     external fun nativeSetHevcSupported(supported: Boolean)
     external fun nativeFallbackToH264(sessionToken: Long): Boolean
     external fun nativeConnect(

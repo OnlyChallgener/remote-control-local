@@ -869,7 +869,7 @@ impl App {
         let phase = self.self_update.snapshot();
         let controlling_others = !self.b.sessions().is_empty();
         let being_controlled = snap.hosting.is_some();
-        let title = format!("Remote Control v{}", crate::update::APP_VERSION);
+        let title = format!("{} v{}", crate::release::display_name(), crate::update::APP_VERSION);
         let desc = match &phase {
             UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
             UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),

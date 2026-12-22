@@ -526,6 +526,7 @@ pub(super) fn chrome_fill_convex(p: &egui::Painter, points: &[Pos2], color_at: i
 }
 
 /// The app's icon (`appIconSvg` in the demo), 16 points square at `at`.
+#[cfg(not(rc_local_build))]
 pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
     use egui::epaint::{CornerRadiusF32, tessellator::path::rounded_rectangle};
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(at + vec2(x, y), vec2(w, h));
@@ -563,6 +564,23 @@ pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
     p.rect_filled(r(13.0, 12.0, 2.0, 1.0), 0.0, hex(0xc6def8));
 }
 
+#[cfg(rc_local_build)]
+pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
+    let ctx = p.ctx();
+    let key = Id::new("labremote.chrome-mark");
+    let existing = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key));
+    let texture = existing.unwrap_or_else(|| {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [48, 48], include_bytes!("../../../assets/labremote-48.rgba"),
+        );
+        let handle = ctx.load_texture("labremote.chrome-mark", image, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+        handle
+    });
+    p.image(texture.id(), Rect::from_min_size(at, vec2(16.0, 16.0)),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
 /// The title bar (`#win .titlebar`): the app's icon and name on the left,
 /// the caption buttons on the right. It is the window's own surface; the
 /// host makes it drag the window and hands it the buttons' pointer state.
@@ -596,7 +614,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     p.text(
         pos2(bar.left() + 39.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Remote Control",
+        crate::release::display_name(),
         FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
         pal().text2,
     );

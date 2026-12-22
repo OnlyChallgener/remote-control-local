@@ -1,5 +1,11 @@
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
+// Presentation only. Keep the native window lookup title, service, IPC and data identity unchanged.
+#[cfg(win_mac_desktop)]
+pub fn display_name() -> &'static str {
+    if cfg!(rc_local_build) { crate::i18n::tr("极客远程", "LabRemote") } else { "Remote Control" }
+}
+
 #[cfg(any(test, win_mac_desktop))]
 pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
 

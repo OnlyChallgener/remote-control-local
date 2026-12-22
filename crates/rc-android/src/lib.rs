@@ -18,7 +18,49 @@ use rc_mobile::{
     doctor,
     engine::{self, Engine},
 };
-use rc_viewer::session::Callback;
+use rc_viewer::session::{Callback, KeyOutputReceipt};
+use std::collections::VecDeque;
+
+static NEXT_KEY_TICKET: AtomicU64 = AtomicU64::new(1);
+
+// Global IDs never repeat across ViewModel replacement. Keep the bounded lookup on the
+// exact Java binding, not the engine/session singleton: an old callback cannot consume
+// an equal (epoch, frame) after reconnect or deliver a key to a replacement reader.
+#[derive(Default)]
+struct KeyTickets<T>(VecDeque<(u64, u64, T)>);
+
+impl<T> KeyTickets<T> {
+    fn issue(&mut self, token: u64, value: T) -> u64 {
+        let id = NEXT_KEY_TICKET.fetch_add(1, Ordering::Relaxed);
+        if self.0.len() == 16 { self.0.pop_front(); }
+        self.0.push_back((id, token, value));
+        id
+    }
+    fn take(&mut self, token: u64, id: u64) -> Option<T> {
+        let i = self.0.iter().position(|&(k, t, _)| k == id && t == token)?;
+        self.0.remove(i).map(|(_, _, v)| v)
+    }
+}
+
+#[cfg(test)]
+mod key_ticket_tests {
+    use super::KeyTickets;
+
+    #[test]
+    fn tickets_are_binding_scoped_session_checked_bounded_and_consumed_once() {
+        let mut first = KeyTickets::default();
+        let mut next = KeyTickets::default();
+        let old = first.issue(7, 101);
+        let new = next.issue(7, 102);
+        assert_eq!(next.take(7, old), None);
+        assert_eq!(next.take(8, new), None);
+        assert_eq!(next.take(7, new), Some(102));
+        assert_eq!(next.take(7, new), None);
+        for i in 0..17 { first.issue(7, i); }
+        assert_eq!(first.0.len(), 16);
+        assert_eq!(first.take(7, old), None);
+    }
+}
 
 static ENGINE: OnceLock<Mutex<Option<Arc<Engine>>>> = OnceLock::new();
 
@@ -44,6 +86,8 @@ struct Binding {
     // IDs are valid while this class remains loaded, including across a concurrent rebind.
     _class: GlobalRef,
     video: JMethodID,
+    key_video: Option<JMethodID>,
+    tickets: Mutex<KeyTickets<KeyOutputReceipt>>,
     pcm: JMethodID,
     cursor: JMethodID,
     stats: JMethodID,
@@ -52,7 +96,24 @@ struct Binding {
 impl Binding {
     fn new(env: &mut JNIEnv<'_>, obj: JObject<'_>) -> jni::errors::Result<Self> {
         let class = env.get_object_class(&obj)?;
+        // Preserve old Android callbacks. Only silence NoSuchMethodError for this
+        // optional capability; other pending VM exceptions must still abort binding.
+        let key_video = match env.get_method_id(&class, "onKeyVideoFrame", "(JIIIJLjava/nio/ByteBuffer;J)V") {
+            Ok(method) => Some(method),
+            Err(e) => {
+                let exception = env.exception_occurred()?;
+                if exception.is_null() { return Err(e); }
+                env.exception_clear()?;
+                if !env.is_instance_of(&exception, "java/lang/NoSuchMethodError")? {
+                    env.throw(exception)?;
+                    return Err(e);
+                }
+                None
+            }
+        };
         Ok(Self {
+            key_video,
+            tickets: Mutex::new(KeyTickets(VecDeque::new())),
             video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJLjava/nio/ByteBuffer;)V")?,
             pcm: env.get_method_id(&class, "onAudioPcm", "(JIILjava/nio/ByteBuffer;)V")?,
             cursor: env.get_method_id(&class, "onCursorPos", "(JZII)V")?,
@@ -572,6 +633,31 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_key_video_frame(&self, token: u64, codec: i32, w: i32, h: i32, host_us: i64, data: &[u8], receipt: KeyOutputReceipt) {
+        // Covers failure to reach JNI, input saturation, decoder flush or no output.
+        // A real success cancels the reader's deadline; the deadline itself never ACKs.
+        receipt.watch_output();
+        self.with_binding(|env, b| {
+            // SAFETY: Kotlin synchronously copies the bytes before enqueuing decode.
+            let Ok(arr) = (unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len()) }) else { return };
+            if let Some(method) = b.key_video {
+                let ticket = b.tickets.lock().unwrap().issue(token, receipt);
+                // SAFETY: exact optional signature cached by Binding::new.
+                let _ = unsafe { env.call_method_unchecked(b.obj.as_obj(), method, ReturnType::Primitive(Primitive::Void), &[
+                    JValue::Long(token as jlong), JValue::Int(codec), JValue::Int(w), JValue::Int(h),
+                    JValue::Long(host_us), JValue::Object(&arr), JValue::Long(ticket as jlong),
+                ].map(|v| v.as_jni())) };
+            } else {
+                // Legacy Android ABI only: retain its historical synchronous contract.
+                let sent = unsafe { env.call_method_unchecked(b.obj.as_obj(), b.video, ReturnType::Primitive(Primitive::Void), &[
+                    JValue::Long(token as jlong), JValue::Int(codec), JValue::Bool(1), JValue::Int(w), JValue::Int(h),
+                    JValue::Long(host_us), JValue::Object(&arr),
+                ].map(|v| v.as_jni())) }.is_ok();
+                if sent { receipt.decoded(); }
+            }
+        });
+    }
+
     fn on_video_frame(
         &self,
         token: u64,
@@ -601,6 +687,16 @@ impl Callback for JniCallback {
             }
         });
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeKeyOutput(
+    _env: JNIEnv<'_>, _class: JClass<'_>, token: jlong, ticket: jlong,
+) {
+    let Some(cb) = CALLBACK.get() else { return };
+    let b = cb.binding.read().unwrap();
+    let receipt = b.tickets.lock().unwrap().take(token as u64, ticket as u64);
+    if let Some(receipt) = receipt { receipt.decoded(); }
 }
 
 fn jstr(env: &mut JNIEnv<'_>, s: JString<'_>) -> String {
@@ -1620,5 +1716,5 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDiagnoseN
 #[cfg(rc_local_build)]
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_local_jni_build_marker() -> *const u8 {
-    concat!("rc-local-jni:", env!("RC_APP_VERSION"), "\0").as_ptr()
+    concat!("rc-local-jni:", env!("RC_APP_VERSION"), ":", env!("RC_LOCAL_BUILD_SERIAL"), "\0").as_ptr()
 }

@@ -1702,7 +1702,7 @@ mod local_channel_tests {
     #[test]
     fn fork_never_offers_upstream_payloads() {
         for (v, newer) in [("1.3.6", false), ("1.3.7-rc.1", false), ("1.3.7-rc.2", true), ("1.3.7", true)] {
-            let result = classify_release(manifest(v), "1.3.7-local.1", true, "1.3.7-rc.1");
+            let result = classify_release(manifest(v), "0.1.0", true, "1.3.7-rc.1");
             assert!(matches!(result, CheckResult::Upstream { version, newer_than_base }
                 if version == v && newer_than_base == newer));
         }

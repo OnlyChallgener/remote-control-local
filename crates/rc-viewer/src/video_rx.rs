@@ -52,6 +52,8 @@ pub enum RxEvent {
     Keyframe { header: KeyframeStreamHeader, payload: Bytes },
     KeyDecoded { epoch: u32, frame: u32 },
     KeyNoOutput { epoch: u32, frame: u32 },
+    /// Output-aware asynchronous decoder accepted a key for processing.
+    WatchKeyOutput { epoch: u32, frame: u32 },
     // A decoder error also invalidates a live datagram chain. A buffered
     // picture, by contrast, can still be released by the next datagram.
     DecodeFailed { epoch: u32 },
@@ -137,6 +139,7 @@ impl Pictures {
         self.assembled_meta.insert((epoch, c.frame), (c.path_epoch, c.recovered || c.resent));
         sample(Sample::Picture { frame: c.frame, host_us: header.host_us, bytes, recovered: c.recovered });
         let d = Delivered {
+            recovery_key: false,
             epoch,
             frame: c.frame,
             header,
@@ -237,6 +240,7 @@ pub async fn run(
                             }
                         }
                     }
+                    RxEvent::WatchKeyOutput { epoch, frame } => rx.ro.watch_key_output(epoch, frame, now),
                     RxEvent::KeyNoOutput { epoch, frame } => rx.ro.key_no_output(epoch, frame, now),
                     RxEvent::KeyDecoded { epoch, frame } => {
                         if let Some(msg) = rx.ro.key_decoded(epoch, frame) {

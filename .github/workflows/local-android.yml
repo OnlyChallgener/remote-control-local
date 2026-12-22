@@ -71,10 +71,16 @@ jobs:
           import pathlib, re, sys, zipfile
           apk, badging = map(pathlib.Path, sys.argv[1:])
           profile = pathlib.Path("local-build.properties").read_text()
-          match = re.search(r"^version=(\d+\.\d+\.\d+-local\.([1-9]\d*))\s*$", profile, re.M)
-          if not match or not 1 <= int(match[2]) <= 65535:
-              raise SystemExit("Invalid local-build.properties version")
-          version, serial = match.group(1, 2)
+          props = dict(line.split("=", 1) for line in profile.splitlines() if "=" in line and not line.startswith("#"))
+          version, serial = props["version"], props["serial"]
+          part = r"(?:0|[1-9][0-9]*)"
+          if not re.fullmatch(fr"{part}\.{part}\.{part}", version) or max(map(int, version.split("."))) > 65535:
+              raise SystemExit("Invalid LabRemote release version")
+          if not re.fullmatch(r"[1-9][0-9]*", serial) or int(serial) > 2_100_000_000:
+              raise SystemExit("Invalid independent Android versionCode")
+          labels = badging.read_text().splitlines()
+          if "application-label:'LabRemote'" not in labels or "application-label-zh:'极客远程'" not in labels:
+              raise SystemExit("Missing LabRemote launcher label")
           package = next(line for line in badging.read_text().splitlines() if line.startswith("package: "))
           identity = dict(re.findall(r"(\w+)='([^']*)'", package))
           for key, value in {"name": "com.rc.android.local.debug", "versionName": version, "versionCode": serial}.items():
@@ -96,7 +102,7 @@ jobs:
               image = z.read(target)
               if image[:6] != b"\x7fELF\x02\x01" or image[18:20] != b"\xb7\x00":
                   raise SystemExit("Packaged JNI is not little-endian AArch64 ELF64")
-              if f"rc-local-jni:{version}\0".encode() not in image:
+              if f"rc-local-jni:{version}:{serial}\0".encode() not in image:
                   raise SystemExit("Local JNI marker/version missing from packaged APK")
           print(f"Verified {identity['name']} {version} ({serial}), arm64-v8a")
           PY

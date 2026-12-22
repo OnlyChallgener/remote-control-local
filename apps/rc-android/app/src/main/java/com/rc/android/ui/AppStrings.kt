@@ -390,6 +390,9 @@ data class RcStrings(
         primary -> "$monPrimary ${index + 1}"
         else -> "$monScreen ${index + 1}"
     }
+    val productName: String get() = if (!com.rc.android.BuildConfig.UPSTREAM_READ_ONLY) "Remote Control"
+        else if (isEn) "LabRemote" else "极客远程"
+
     fun monitorKind(kind: Int): String = when (kind) {
         1 -> monKindPersistent
         2 -> monKindTemp

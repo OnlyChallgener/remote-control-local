@@ -1,13 +1,13 @@
-name: LabRemote isolated regression
+name: LabRemote v0.1.0 final regression
 "on":
   push:
-    branches: [codex/labremote-e7be06a-check-20261222]
+    branches: [codex/labremote-v010-ack-check-20261222]
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 85
+    timeout-minutes: 90
     env:
       RC_DISTRIBUTION: local
       CARGO_INCREMENTAL: '0'
@@ -16,11 +16,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Compile and test shared Rust modules
+      - name: Shared Rust regression
         run: cargo test --locked -p rc-net -p rc-proto -p rc-stream -p rc-viewer -- --test-threads=2
-      - name: Windows full regression on isolated runner
+      - name: Windows complete regression on isolated runner
         if: always()
         run: cargo test --locked -p remote-control --bin remote-control -- --test-threads=2
+      - name: Verify Windows build and version resource (no distribution)
+        if: always()
+        shell: pwsh
+        run: |
+          cargo build --locked -p remote-control --bin remote-control
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info=(Get-Item target/debug/remote-control.exe).VersionInfo
+          $parts=($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart) -join '.'
+          "VERSION File=$($info.FileVersion) Product=$($info.ProductVersion) Fixed=$parts"
+          if ($info.FileVersion -cne '0.1.0' -or $info.ProductVersion -cne '0.1.0' -or $parts -ne '0.1.0.0') { throw 'LabRemote Windows version mismatch' }
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -44,7 +54,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
           cargo install cargo-ndk --locked --version 4.1.2
-      - name: Compile Android ARM64 native bridge
+      - name: Compile Android ARM64 JNI
         shell: bash
         run: |
           cargo ndk -t arm64-v8a -P 29 -o "$RUNNER_TEMP/check-jni" build --profile android-dist --locked -p rc-android
@@ -53,6 +63,6 @@ jobs:
         with:
           gradle-version: '8.11.1'
           cache-disabled: true
-      - name: Android JVM regression
+      - name: Android JVM regression and branded source resource validation
         shell: bash
-        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest
+        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest :app:processLocalDistResources :app:compileLocalDistKotlin

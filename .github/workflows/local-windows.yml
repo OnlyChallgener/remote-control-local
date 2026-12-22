@@ -33,15 +33,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $props = Get-Content -Raw -LiteralPath local-build.properties | ConvertFrom-StringData
           $version = $props.version
-          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-local\.([1-9][0-9]*)$') {
-            throw 'Expected the local Windows version X.Y.Z-local.N'
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Expected the LabRemote release version X.Y.Z'
           }
-          $expectedFixed = $version.Replace('-local.', '.')
+          $expectedFixed = "$version.0"
           $exe = Get-Item -LiteralPath 'target/release/remote-control.exe' -ErrorAction Stop
           $info = $exe.VersionInfo
           $fileFixed = ($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
           $productFixed = ($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
-          if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version -or
+          if ($info.ProductName -cne 'LabRemote' -or $info.FileVersion -cne $version -or $info.ProductVersion -cne $version -or
               $fileFixed -ne $expectedFixed -or $productFixed -ne $expectedFixed) {
             throw "Unexpected EXE versions: file=$($info.FileVersion) ($fileFixed), product=$($info.ProductVersion) ($productFixed); expected $version ($expectedFixed)"
           }
@@ -53,7 +53,7 @@ jobs:
       - name: Upload unsigned portable EXE and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: remote-control-windows-x86_64-${{ steps.verify.outputs.version }}-unsigned
+          name: LabRemote-windows-x86_64-v${{ steps.verify.outputs.version }}-unsigned
           path: |
             target/release/remote-control.exe
             target/release/remote-control.exe.sha256

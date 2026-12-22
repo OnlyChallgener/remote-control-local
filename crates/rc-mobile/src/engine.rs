@@ -666,6 +666,10 @@ impl Callback for DesktopCallback {
         self.ui.on_route_changed(token, relay_only);
     }
 
+    fn on_key_video_frame(&self, token: u64, codec: i32, w: i32, h: i32, us: i64, data: &[u8], receipt: rc_viewer::session::KeyOutputReceipt) {
+        self.ui.on_key_video_frame(token, codec, w, h, us, data, receipt);
+    }
+
     forward_ui! {
         on_devices_updated(devices_json: &str);
         on_file_pending(json: &str);

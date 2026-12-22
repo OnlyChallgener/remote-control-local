@@ -33,9 +33,13 @@ pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
 const BEHIND_MAX: u32 = 8;
+const ASYNC_KEY_WAIT: Duration = Duration::from_millis(1500);
+const MAX_ASYNC_KEY_RETRIES: u8 = 3;
 const EMPTY_KEY_RETRY: Duration = Duration::from_millis(500);
 
 pub struct Delivered {
+    /// Local provenance only; an in-band IDR during normal playback has no KeyReady gate.
+    pub recovery_key: bool,
     /// Generation stamped by the sender; keep it with the frame through decoder output.
     pub epoch: u32,
     pub frame: u32,
@@ -58,6 +62,7 @@ enum Phase {
 pub struct Reorder {
     epoch: u32,
     empty_key_streak: u8,
+    async_retries: u8,
     phase: Phase,
     pending: BTreeMap<u32, Delivered>,
     gap_since: Option<Instant>,
@@ -94,6 +99,7 @@ impl Reorder {
         if epoch != self.epoch {
             return None;
         }
+        self.async_retries = 0; // Explicit restart, e.g. reattached surface or new monitor.
         Some(self.request_key())
     }
 
@@ -137,7 +143,19 @@ impl Reorder {
             return None;
         }
         self.phase = Phase::Decoding { frame: h.frame, received: now, retry_at: None };
-        Some(Delivered { epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
+        Some(Delivered { recovery_key: true, epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
+    }
+
+    /// Only a pending recovery picture gets a watchdog. Normal datagram keys, stale readers'
+    /// pictures, and duplicate arms cannot allocate timers or postpone the deadline.
+    pub fn watch_key_output(&mut self, epoch: u32, frame: u32, now: Instant) {
+        if let Phase::Decoding { frame: expected, retry_at, .. } = &mut self.phase
+            && epoch == self.epoch && frame == *expected && retry_at.is_none()
+            && self.async_retries < MAX_ASYNC_KEY_RETRIES
+        {
+            *retry_at = Some(now + ASYNC_KEY_WAIT * (1 << self.async_retries));
+            self.async_retries += 1;
+        }
     }
 
     /// A synchronous decoder consumed this key without producing a picture. No P-frame
@@ -158,6 +176,7 @@ impl Reorder {
             return None;
         }
         self.empty_key_streak = 0;
+        self.async_retries = 0;
         self.phase = Phase::Playing { next: frame.wrapping_add(1) };
         self.recovered = self.lost_at.take().map(|t| {
             (received.duration_since(t), self.last_out.map(|before| received.duration_since(before)))
@@ -298,6 +317,7 @@ mod tests {
 
     fn frame(epoch: u32, id: u32, key: bool, t: Instant) -> Delivered {
         Delivered {
+            recovery_key: false,
             epoch,
             frame: id,
             header: FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 64, host_us: 0 },
@@ -335,6 +355,29 @@ mod tests {
         let mut out = Vec::new();
         r.push_into(frame(epoch, id, key, t), t, &mut out);
         out.iter().map(|d| d.frame).collect()
+    }
+
+    #[test]
+    fn async_key_output_deadlines_are_exact_and_terminate() {
+        let mut now = Instant::now();
+        let mut r = Reorder::default();
+        assert_eq!(r.tick(now), need(1));
+        for e in 1..=4 {
+            receive(&mut r, frame(e, 7, true, now)).unwrap();
+            r.watch_key_output(e - 1, 7, now);
+            r.watch_key_output(e, 8, now);
+            assert_eq!(r.next_deadline(now), None);
+            r.watch_key_output(e, 7, now);
+            r.watch_key_output(e, 7, now + ASYNC_KEY_WAIT);
+            if e == 4 { break; }
+            now += ASYNC_KEY_WAIT * (1 << (e - 1));
+            assert_eq!(r.next_deadline(now), Some(now));
+            assert_eq!(r.tick(now), need(e + 1));
+            assert_eq!(r.key_decoded(e, 7), None);
+        }
+        assert_eq!(r.next_deadline(now), None, "dead decoder does not request forever");
+        assert_eq!(r.key_decoded(4, 7), ready(4, 7), "a genuinely late current output is usable");
+        assert_eq!(r.key_decoded(4, 7), None);
     }
 
     #[test]

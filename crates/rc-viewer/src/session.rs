@@ -48,6 +48,31 @@ use tokio::sync::{mpsc, watch};
 use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
 use crate::video_rx::{self, FramePush, RxEvent, Sample};
 
+/// A one-shot local capability for precisely one picture from one reader. In particular,
+/// a delayed platform output never looks up the currently active connection.
+pub struct KeyOutputReceipt {
+    reader: mpsc::WeakUnboundedSender<RxEvent>,
+    epoch: u32,
+    frame: u32,
+}
+
+impl KeyOutputReceipt {
+    fn new(reader: &mpsc::UnboundedSender<RxEvent>, epoch: u32, frame: u32) -> Self {
+        Self { reader: reader.downgrade(), epoch, frame }
+    }
+    /// Arm the exact async decoder's bounded output deadline, not a network loss.
+    pub fn watch_output(&self) {
+        if let Some(tx) = self.reader.upgrade() {
+            let _ = tx.send(RxEvent::WatchKeyOutput { epoch: self.epoch, frame: self.frame });
+        }
+    }
+    pub fn decoded(self) {
+        if let Some(tx) = self.reader.upgrade() {
+            let _ = tx.send(RxEvent::KeyDecoded { epoch: self.epoch, frame: self.frame });
+        }
+    }
+}
+
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
     fn on_devices_updated(&self, devices_json: &str);
@@ -98,6 +123,11 @@ pub trait Callback: Send + Sync + 'static {
     fn on_gamepad_driver_status(&self, _session_token: u64, _status: i32, _error: &str) {}
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
+    /// Optional output-aware bridge. Old/synchronous adapters retain their original callback.
+    fn on_key_video_frame(&self, token: u64, codec: i32, w: i32, h: i32, host_us: i64, data: &[u8], receipt: KeyOutputReceipt) {
+        self.on_video_frame(token, codec, true, w, h, host_us, data);
+        receipt.decoded();
+    }
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -1678,17 +1708,12 @@ async fn run_session(
                     break;
                 }
                 let codec = if d.header.hevc { 1 } else { 0 };
-                cb_frame.on_video_frame(
-                    token,
-                    codec,
-                    d.header.key,
-                    d.header.width as i32,
-                    d.header.height as i32,
-                    d.header.host_us as i64,
-                    &d.data,
-                );
-                if d.header.key {
-                    let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
+                let (w, h, us) = (d.header.width as i32, d.header.height as i32, d.header.host_us as i64);
+                if d.recovery_key {
+                    cb_frame.on_key_video_frame(token, codec, w, h, us, &d.data,
+                        KeyOutputReceipt::new(&tx, d.epoch, d.frame));
+                } else {
+                    cb_frame.on_video_frame(token, codec, d.header.key, w, h, us, &d.data);
                 }
             }
         })
@@ -2552,6 +2577,7 @@ mod tests {
         let (tx, _) = mpsc::unbounded_channel();
         q.bind(tx.clone());
         let picture = |frame, key| Delivered {
+            recovery_key: false,
             epoch: 0,
             header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
             data: bytes::Bytes::new(),
@@ -2878,6 +2904,7 @@ mod tests {
         let (old, mut old_rx) = mpsc::unbounded_channel();
         queue.bind(old.clone());
         let frame = |frame, key| Delivered {
+            recovery_key: false,
             epoch: 0,
             header: rc_proto::proto::FrameHeader {
                 key, hevc: false, yuv444: false, width: 1920, height: 1080, host_us: 0,
@@ -2895,8 +2922,11 @@ mod tests {
         queue.bind(new.clone());
         assert!(matches!(queue.push(&new, frame(0, true)), FramePush::Queued));
         assert!(matches!(queue.push(&old, frame(0, true)), FramePush::Closed));
-        delayed.send(RxEvent::KeyDecoded { epoch: 1, frame: 0 }).unwrap();
-        assert!(old_rx.try_recv().is_ok());
+        let receipt = KeyOutputReceipt::new(&delayed, 1, 0);
+        receipt.watch_output();
+        receipt.decoded();
+        assert!(matches!(old_rx.try_recv(), Ok(RxEvent::WatchKeyOutput { epoch: 1, frame: 0 })));
+        assert!(matches!(old_rx.try_recv(), Ok(RxEvent::KeyDecoded { epoch: 1, frame: 0 })));
         assert!(new_rx.try_recv().is_err());
         let (picture, owner) = queue.pop().unwrap();
         assert_eq!(picture.frame, 0);
