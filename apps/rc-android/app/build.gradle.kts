@@ -7,15 +7,19 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val distribution = providers.environmentVariable("RC_DISTRIBUTION").orElse("upstream").get()
+require(distribution in setOf("upstream", "local")) { "Invalid RC_DISTRIBUTION" }
+val localBuild = distribution == "local"
+
 val signingProps = Properties().apply {
     val homeCfg = file("${System.getProperty("user.home")}/.config/remote-control/android-signing.properties")
-    if (homeCfg.isFile) {
+    if (!localBuild && homeCfg.isFile) {
         FileInputStream(homeCfg).use { load(it) }
     }
 }
 
 fun signingValue(envKey: String, propKey: String): String? =
-    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+    if (localBuild) null else System.getenv(envKey)?.takeIf { it.isNotBlank() }
         ?: signingProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 
 val releaseStorePath = signingValue("RC_ANDROID_KEYSTORE_PATH", "storeFile")
@@ -28,9 +32,6 @@ val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
     !releaseKeyPass.isNullOrBlank() &&
     file(releaseStorePath).isFile
 
-val distribution = providers.environmentVariable("RC_DISTRIBUTION").orElse("upstream").get()
-require(distribution in setOf("upstream", "local")) { "Invalid RC_DISTRIBUTION" }
-val localBuild = distribution == "local"
 val profile = Properties().apply {
     rootProject.file("../../local-build.properties").inputStream().use { load(it) }
 }
@@ -126,6 +127,15 @@ android {
             if (!localBuild) versionNameSuffix = "-debug"
             isMinifyEnabled = false
         }
+        if (localBuild) {
+            create("localDist") {
+                initWith(getByName("release"))
+                applicationIdSuffix = ".debug" // keep the existing independent installation and its data
+                isDebuggable = false
+                signingConfig = signingConfigs.getByName("debug") // CI staging key only
+                matchingFallbacks += "release"
+            }
+        }
     }
 
     compileOptions {
@@ -161,15 +171,17 @@ androidComponents {
     if (localBuild) {
         beforeVariants(selector().withBuildType("release")) { it.enable = false }
     }
-    onVariants(selector().withBuildType("release")) { variant ->
-        variant.packaging.dex.useLegacyPackaging.set(true)
+    onVariants { variant ->
+        if (variant.buildType == "release" || variant.buildType == "localDist") {
+            variant.packaging.dex.useLegacyPackaging.set(true)
+        }
     }
 }
 
 // cargo-ndk supplies JNI separately; Gradle otherwise accepts an empty native directory.
 // This is a packaging sanity check, not a replacement for APK signature verification.
 if (localBuild) {
-    tasks.matching { it.name == "mergeDebugNativeLibs" }.configureEach {
+    tasks.matching { it.name in setOf("mergeDebugNativeLibs", "mergeLocalDistNativeLibs") }.configureEach {
         val jni = project.layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/librc_android.so").asFile
         inputs.property("localNativeVersion", appVersionName)
         inputs.files(jni)

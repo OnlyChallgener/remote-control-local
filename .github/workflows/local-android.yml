@@ -53,15 +53,16 @@ jobs:
           gradle-version: '8.11.1'
           cache-disabled: true
 
-      - name: Run Android unit tests and assemble local Debug
+      - name: Run Android unit tests and assemble optimized local distribution
         shell: bash
-        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest :app:assembleLocalDist
 
       - name: Verify packaged app identity, ABI, marker and signature
         shell: bash
         run: |
           set -euo pipefail
-          apk="apps/rc-android/app/build/outputs/apk/debug/remote-control-debug.apk"
+          apk="apps/rc-android/app/build/outputs/apk/localDist/remote-control-localDist.apk"
+          test -s apps/rc-android/app/build/outputs/mapping/localDist/mapping.txt
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
           "$tools/apksigner" verify --verbose --print-certs "$apk"
@@ -79,7 +80,15 @@ jobs:
           for key, value in {"name": "com.rc.android.local.debug", "versionName": version, "versionCode": serial}.items():
               if identity.get(key) != value:
                   raise SystemExit(f"Manifest {key} mismatch: expected {value}, got {identity.get(key)}")
+          if "application-debuggable" in badging.read_text().splitlines():
+              raise SystemExit("Refusing to distribute a debuggable APK")
           with zipfile.ZipFile(apk) as z:
+              dex = [e for e in z.infolist() if re.fullmatch(r"classes(?:[0-9]+)?[.]dex", e.filename)]
+              if not dex or any(e.compress_type != zipfile.ZIP_DEFLATED for e in dex):
+                  raise SystemExit("Missing or uncompressed DEX in distribution APK")
+              print(f"APK: {apk.stat().st_size:,} bytes; compressed DEX: {sum(e.compress_size for e in dex):,} bytes")
+              for e in sorted(z.infolist(), key=lambda e: -e.compress_size)[:8]:
+                  print(f"  {e.filename}: {e.compress_size:,} bytes in APK ({e.file_size:,} unpacked)")
               libs = [n for n in z.namelist() if n.startswith("lib/") and n.endswith(".so")]
               target = "lib/arm64-v8a/librc_android.so"
               if {p.split("/")[1] for p in libs} != {"arm64-v8a"} or libs.count(target) != 1:
@@ -94,15 +103,15 @@ jobs:
           # Hosted runners generate a fresh Debug signer. Re-sign the downloaded APK
           # with the same private LOCAL keystore before installation for upgrade continuity.
           mkdir -p dist
-          cp "$apk" dist/remote-control-local-arm64-ci-debug.apk
-          (cd dist && sha256sum remote-control-local-arm64-ci-debug.apk > SHA256SUMS.txt)
+          cp "$apk" dist/remote-control-local-arm64-ci.apk
+          (cd dist && sha256sum remote-control-local-arm64-ci.apk > SHA256SUMS.txt)
 
       - name: Upload build artifact (not a release)
         uses: actions/upload-artifact@v4
         with:
           name: remote-control-local-android-arm64
           path: |
-            dist/remote-control-local-arm64-ci-debug.apk
+            dist/remote-control-local-arm64-ci.apk
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
