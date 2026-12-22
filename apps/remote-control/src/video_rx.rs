@@ -74,6 +74,9 @@ impl RxCounters {
     }
 }
 
+const FRAME_QUEUE_CAP: usize = 8;
+const FRAME_QUEUE_BYTE_CAP: usize = 8 * 1024 * 1024;
+
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
 /// resize / quit events wake the renderer immediately instead of waiting on a
 /// 30 ms `mpsc::recv_timeout`.
@@ -88,6 +91,7 @@ struct FrameQueueState {
     feedback: BatchFeedback,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
+    queued_bytes: usize,
     woken: bool,
     closed: bool,
 }
@@ -100,6 +104,7 @@ impl FrameQueue {
         s.feedback = BatchFeedback { generation, sender };
         s.first_idr = None;
         s.frames.clear();
+        s.queued_bytes = 0;
         generation
     }
 
@@ -109,25 +114,34 @@ impl FrameQueue {
     }
 
     pub fn push(&self, f: Delivered) -> bool {
-        self.push_inner(None, f)
+        matches!(self.push_inner(None, f), FramePush::Queued)
     }
 
     pub(crate) fn is_current(&self, generation: u64) -> bool {
         self.inner.lock().unwrap().feedback.generation == generation
     }
 
-    fn push_inner(&self, generation: Option<u64>, f: Delivered) -> bool {
+    fn push_inner(&self, generation: Option<u64>, f: Delivered) -> FramePush {
         let mut s = self.inner.lock().unwrap();
         if s.closed || generation.is_some_and(|g| g != s.feedback.generation) {
-            return false;
+            return FramePush::Closed;
         }
         if f.header.key {
             if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
+            // Always accept a recovery key, even if it alone exceeds the byte budget.
             s.frames.clear();
+            s.queued_bytes = 0;
+        } else if s.frames.len() >= FRAME_QUEUE_CAP
+            || s.queued_bytes.saturating_add(f.data.len()) > FRAME_QUEUE_BYTE_CAP
+        {
+            // Dropping a delta breaks the decoder reference chain; report it so
+            // the existing recovery path asks for a fresh keyframe.
+            return FramePush::DroppedPFrame;
         }
+        s.queued_bytes = s.queued_bytes.saturating_add(f.data.len());
         s.frames.push(f);
         self.cv.notify_one();
-        true
+        FramePush::Queued
     }
 
     pub fn wake(&self) {
@@ -162,6 +176,7 @@ impl FrameQueue {
             return None;
         }
         std::mem::swap(&mut s.frames, out);
+        s.queued_bytes = 0;
         Some(s.feedback.clone())
     }
 
@@ -215,13 +230,15 @@ async fn run_reader(
         rx_events,
         |f| {
             let non_empty = !f.data.is_empty();
-            if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
-            if non_empty {
-                let mut k = counters.lock().unwrap();
-                if k.generation == generation { k.ready_frames += 1; }
+            let result = frames.push_inner(Some(generation), f);
+            if matches!(result, FramePush::Queued) {
+                if non_empty {
+                    let mut k = counters.lock().unwrap();
+                    if k.generation == generation { k.ready_frames += 1; }
+                }
+                if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
             }
-            if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
-            FramePush::Queued
+            result
         },
         |d| {
             if let Some(a) = &audio {
@@ -365,7 +382,7 @@ mod tests {
         let t = Instant::now();
         let (old_tx, mut old_ev) = mpsc::unbounded_channel();
         let old = q.reset_generation(Some(old_tx));
-        assert!(q.push_inner(Some(old), idr(1, t)));
+        assert!(matches!(q.push_inner(Some(old), idr(1, t)), FramePush::Queued));
         let mut batch = vec![];
         let feedback = q.take_with_feedback(Duration::ZERO, &mut batch).unwrap();
         let (new_tx, mut new_ev) = mpsc::unbounded_channel();
@@ -373,14 +390,77 @@ mod tests {
         feedback.send(video_rx::RxEvent::KeyNoOutput { epoch: 1, frame: 1 });
         assert!(matches!(old_ev.try_recv(), Ok(video_rx::RxEvent::KeyNoOutput { epoch: 1, frame: 1 })));
         assert!(new_ev.try_recv().is_err());
-        assert!(!q.push_inner(Some(old), idr(2, t)));
+        assert!(matches!(q.push_inner(Some(old), idr(2, t)), FramePush::Closed));
         assert_eq!(q.first_idr_at(), None);
         assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
         let later = t + Duration::from_secs(1);
-        assert!(q.push_inner(Some(new), idr(3, later)));
-        assert!(!q.push_inner(Some(old), idr(4, t)));
+        assert!(matches!(q.push_inner(Some(new), idr(3, later)), FramePush::Queued));
+        assert!(matches!(q.push_inner(Some(old), idr(4, t)), FramePush::Closed));
         assert_eq!(q.first_idr_at(), Some(later));
         assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 3);
+    }
+
+    #[test]
+    fn frame_limit_drops_only_the_incoming_delta_and_preserves_order() {
+        let q = FrameQueue::default();
+        for i in 0..FRAME_QUEUE_CAP as u32 {
+            assert!(matches!(q.push_inner(None, mk_frame(i, i == 0)), FramePush::Queued));
+        }
+        let overflow = FRAME_QUEUE_CAP as u32;
+        assert!(matches!(
+            q.push_inner(None, mk_frame(overflow, false)),
+            FramePush::DroppedPFrame
+        ));
+        let frames = q.take_wait(Duration::ZERO).unwrap();
+        assert!(frames.iter().map(|f| f.frame).eq(0..overflow));
+        // Draining resets the byte accounting, so a fresh delta is accepted.
+        assert!(matches!(q.push_inner(None, mk_frame(99, false)), FramePush::Queued));
+    }
+
+    #[test]
+    fn byte_limit_accounts_for_the_batch_and_resets_after_drain_and_reconnect() {
+        let q = FrameQueue::default();
+        let data = bytes::Bytes::from(vec![0; FRAME_QUEUE_BYTE_CAP / 2]);
+        let half = |i| Delivered { data: data.clone(), ..mk_frame(i, false) };
+        assert!(matches!(q.push_inner(None, half(1)), FramePush::Queued));
+        assert!(matches!(q.push_inner(None, half(2)), FramePush::Queued));
+        let extra = Delivered { data: bytes::Bytes::from_static(b"x"), ..mk_frame(3, false) };
+        assert!(matches!(q.push_inner(None, extra), FramePush::DroppedPFrame));
+        assert!(q.take_wait(Duration::ZERO).unwrap().iter().map(|f| f.frame).eq([1, 2]));
+        assert!(matches!(q.push_inner(None, half(4)), FramePush::Queued));
+        q.reset_generation(None);
+        assert!(matches!(q.push_inner(None, half(5)), FramePush::Queued));
+        assert!(matches!(q.push_inner(None, half(6)), FramePush::Queued));
+        // Byte budget is also per-reader: a late old reader cannot consume it.
+        let (tx, _ev) = mpsc::unbounded_channel();
+        let new = q.reset_generation(Some(tx));
+        assert!(matches!(q.push_inner(Some(new), half(7)), FramePush::Queued));
+        assert!(matches!(q.push_inner(Some(new), half(8)), FramePush::Queued));
+        assert!(matches!(q.push_inner(Some(new - 1), half(9)), FramePush::Closed));
+        assert!(matches!(q.push_inner(Some(new), half(10)), FramePush::DroppedPFrame));
+    }
+
+    #[test]
+    fn oversized_key_replaces_backlog_and_resets_the_byte_budget() {
+        let q = FrameQueue::default();
+        let data = bytes::Bytes::from(vec![0; FRAME_QUEUE_BYTE_CAP + 1]);
+        let t = Instant::now();
+        assert!(matches!(q.push_inner(None, idr(1, t)), FramePush::Queued));
+        assert!(matches!(
+            q.push_inner(None, Delivered { data: data.clone(), ..idr(2, t + Duration::from_millis(1)) }),
+            FramePush::Queued
+        ));
+        let delta = |i| Delivered { data: data.slice(..1), ..mk_frame(i, false) };
+        assert!(matches!(q.push_inner(None, delta(3)), FramePush::DroppedPFrame));
+        let frames = q.take_wait(Duration::ZERO).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].frame, 2);
+        assert!(matches!(q.push_inner(None, delta(4)), FramePush::Queued));
+        // Key supersedes queued deltas and discards their byte accounting.
+        assert!(matches!(q.push_inner(None, idr(5, t)), FramePush::Queued));
+        assert!(matches!(q.push_inner(None, delta(6)), FramePush::Queued));
+        let frames = q.take_wait(Duration::ZERO).unwrap();
+        assert!(frames.iter().map(|f| f.frame).eq([5, 6]));
     }
 
     #[test]

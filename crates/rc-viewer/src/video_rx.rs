@@ -502,6 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn dropped_delta_frame_requests_a_keyframe_instead_of_breaking_the_chain() {
+        let now = Instant::now();
+        let mut rx = Pictures::new();
+        let epoch = start_epoch(&mut rx, now);
+        let next = rx.ro.next().expect("playing");
+        let (ctrl, mut outbound) = mpsc::unbounded_channel();
+        let mut delivered = vec![Delivered {
+            recovery_key: false,
+            epoch,
+            frame: next,
+            header: FrameHeader { key: false, hevc: false, yuv444: false, width: 640, height: 480, host_us: 1 },
+            data: Bytes::from_static(b"delta"),
+            complete_at: now,
+        }];
+        let mut first_idr_since = None;
+        let mut push = |_| FramePush::DroppedPFrame;
+        assert!(deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now));
+        assert_eq!(outbound.try_recv().unwrap(), Msg::NeedKey { epoch: epoch + 1 });
+        assert!(delivered.is_empty());
+        assert!(outbound.try_recv().is_err());
+    }
+
+    #[test]
     fn ack_recovered_frame_and_reorder_before_playout() {
         let now = Instant::now();
         let mut rx = Pictures::new();

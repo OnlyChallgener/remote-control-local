@@ -608,38 +608,48 @@ async fn apply_referee_decision(
     ep: &Endpoint,
     conn: &Connection,
     prev_active: u32,
-    decision: rc_net::referee::RefereeDecision,
+    mut decision: rc_net::referee::RefereeDecision,
+    referee: &mut rc_net::referee::PathReferee,
 ) {
     use rc_net::referee::RefereeDecision;
-    match decision {
-        RefereeDecision::Keep => {}
-        RefereeDecision::Failover { epoch, path_id, reason }
-        | RefereeDecision::StartTrial { epoch, path_id, reason }
-        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
-            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
-                .then(|| iroh::endpoint::PathId::from(prev_active));
-            let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
-            // A reconnect can win while awaiting the endpoint. Both sends still go
-            // only to the retired connection (or fail after its receivers drop).
-            inbox.nominate(epoch, path_id);
-            log!(
-                "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
-                decision,
-                epoch,
-                path_id,
-                reason,
-                net::describe_paths(conn),
-            );
+    loop {
+        match decision {
+            RefereeDecision::Reconnect { reason } => conn.close(0u32.into(), reason.as_bytes()),
+            RefereeDecision::Keep => {}
+            RefereeDecision::Failover { epoch, path_id, reason }
+            | RefereeDecision::StartTrial { epoch, path_id, reason }
+            | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
+                let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
+                    .then(|| iroh::endpoint::PathId::from(prev_active));
+                if !ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await {
+                    // This target was not applied locally. Never send a request that can only
+                    // switch the peer. Process a possible rollback in this same connection.
+                    decision = referee.on_nomination_ack(Instant::now(), epoch, false);
+                    continue;
+                }
+                // A reconnect can win while awaiting the endpoint. Both sends still go
+                // only to the retired connection (or fail after its receivers drop).
+                inbox.nominate(epoch, path_id);
+                log!(
+                    "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
+                    decision,
+                    epoch,
+                    path_id,
+                    reason,
+                    net::describe_paths(conn),
+                );
+            }
+            RefereeDecision::CommitTrial { epoch, path_id, reason } => {
+                log!(
+                    "path_referee: CommitTrial epoch={} path_id={} reason={} paths={}",
+                    epoch,
+                    path_id,
+                    reason,
+                    net::describe_paths(conn),
+                );
+            }
         }
-        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
-            log!(
-                "path_referee: CommitTrial epoch={} path_id={} reason={} paths={}",
-                epoch,
-                path_id,
-                reason,
-                net::describe_paths(conn),
-            );
-        }
+        break;
     }
 }
 
@@ -700,7 +710,7 @@ pub(super) async fn referee_loop(
                 referee.tick(now, &candidates, demand)
             }
         };
-        apply_referee_decision(&inbox, &ep, &conn, prev_active, decision).await;
+        apply_referee_decision(&inbox, &ep, &conn, prev_active, decision, &mut referee).await;
     }
 }
 
@@ -925,7 +935,7 @@ mod tests {
             let mut referee = PathReferee::new(1);
             let now = Instant::now();
             let paths = [PathCandidate { id: 2, tier: PathTier::Direct, alive: true, verified: true,
-                rtt: Duration::from_millis(5) }];
+                rtt: Duration::from_millis(5), route_group: Default::default() }];
             let nomination = referee.tick(now, &paths, ActiveDemand { demanded_bps: 0, active: false });
             assert!(matches!(nomination, RefereeDecision::Failover { epoch: 1, path_id: 2, .. }));
             // An unmatched positive ACK is not allowed to open the media epoch.

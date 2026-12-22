@@ -1,0 +1,829 @@
+//! Lightweight wireless-resilient wrapper around `noq_proto`'s native BBRv3.
+//!
+//! Bare BBRv3 treats any round with >2% packet loss as congestion (`LOSS_THRESH = 0.02`,
+//! `BETA = 0.7`), even when RTT is completely flat (wireless/5G random loss with zero
+//! queueing). Combined with still-screen / `ProbeRTT` decay, `cwnd` collapses to
+//! `4 * SMSS` (~5 KB) and starves video keyframes.
+//!
+//! This wrapper keeps native BBRv3's bandwidth/RTT model intact and adds two guards:
+//! 1. Flat-RTT random-loss shielding: never shield before a real RTT sample exists;
+//!    otherwise suppress forwarding `on_packet_lost` to BBRv3 only when RTT is known
+//!    and not inflated above a sliding 10 s min-RTT baseline and recent loss stays
+//!    below a policer threshold (10% and at least two lost packets). Real congestion
+//!    (RTT inflation, ECN, persistent congestion, or >=10% policer loss) always passes
+//!    through unchanged.
+//! 2. Uncongested floor: when the path is not congested (and not inside a brief
+//!    `ProbeRTT` drain window), keep `cwnd` and `pacing_rate` above a modest floor
+//!    bounded by the measured bandwidth estimate, without inflating it, so low-rate
+//!    links are never paced above their measured capacity and still screens never
+//!    starve the first motion/keyframe burst while native `ProbeRTT` can still drain
+//!    `in_flight` to refresh `min_rtt`.
+
+use std::{
+    any::Any,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use noq_proto::{
+    RttEstimator,
+    congestion::{Bbr3Config, Controller, ControllerFactory, ControllerMetrics},
+};
+
+/// Minimum pacing rate (bytes/s) when uncongested: 2 Mbps (capped by the
+/// measured bandwidth estimate once one exists).
+const FLOOR_BYTES_PER_SEC: u64 = 250_000;
+/// Minimum `cwnd` floor (bytes) when uncongested at the full 2 Mbps floor (~24 packets).
+const MIN_FLOOR_CWND: u64 = 32 * 1024;
+/// Absolute lower bound after scaling the cwnd floor down on low-rate links.
+const MIN_FLOOR_WINDOW: u64 = 4 * 1200;
+/// Upper cap on the uncongested `cwnd` floor so high-RTT links cannot bloat.
+const MAX_FLOOR_CWND: u64 = 96 * 1024;
+/// RTT bounds used when scaling the uncongested `cwnd` floor.
+const MIN_FLOOR_RTT: Duration = Duration::from_millis(40);
+const MAX_FLOOR_RTT: Duration = Duration::from_millis(200);
+
+/// Sliding min-RTT window: two 5 s buckets (5–10 s effective horizon).
+const MIN_RTT_BUCKET: Duration = Duration::from_secs(5);
+/// Minimum excess RTT above `min_rtt` required to call a path queueing/inflated.
+const MIN_INFLATE_SLACK: Duration = Duration::from_millis(25);
+
+/// Rolling loss-rate window: two 500 ms buckets (0.5–1.0 s effective horizon).
+const LOSS_BUCKET: Duration = Duration::from_millis(500);
+/// Loss percentage at or above which flat-RTT loss is treated as a policer/congestion.
+const POLICER_LOSS_PCT: u64 = 10;
+
+#[derive(Debug, Clone)]
+struct SlidingMinRtt {
+    cur: Option<Duration>,
+    prev: Option<Duration>,
+    bucket_start: Instant,
+}
+
+impl SlidingMinRtt {
+    fn new(now: Instant) -> Self {
+        Self { cur: None, prev: None, bucket_start: now }
+    }
+
+    fn record(&mut self, now: Instant, sample: Duration) {
+        self.rotate(now);
+        self.cur = Some(self.cur.map_or(sample, |m| m.min(sample)));
+    }
+
+    fn min(&self) -> Option<Duration> {
+        match (self.cur, self.prev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn rotate(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.bucket_start);
+        if elapsed >= MIN_RTT_BUCKET * 2 {
+            self.prev = None;
+            self.cur = None;
+            self.bucket_start = now;
+        } else if elapsed >= MIN_RTT_BUCKET {
+            self.prev = self.cur;
+            self.cur = None;
+            self.bucket_start = now;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlidingLoss {
+    cur_acked: u64,
+    cur_lost: u64,
+    cur_lost_pkts: u64,
+    prev_acked: u64,
+    prev_lost: u64,
+    prev_lost_pkts: u64,
+    bucket_start: Instant,
+}
+
+impl SlidingLoss {
+    fn new(now: Instant) -> Self {
+        Self {
+            cur_acked: 0,
+            cur_lost: 0,
+            cur_lost_pkts: 0,
+            prev_acked: 0,
+            prev_lost: 0,
+            prev_lost_pkts: 0,
+            bucket_start: now,
+        }
+    }
+
+    fn record_ack(&mut self, now: Instant, bytes: u64) {
+        self.rotate(now);
+        self.cur_acked = self.cur_acked.saturating_add(bytes);
+    }
+
+    fn record_loss(&mut self, now: Instant, bytes: u64) {
+        self.rotate(now);
+        self.cur_lost = self.cur_lost.saturating_add(bytes);
+        self.cur_lost_pkts = self.cur_lost_pkts.saturating_add(1);
+    }
+
+    fn is_high_loss(&self) -> bool {
+        let lost = self.cur_lost.saturating_add(self.prev_lost);
+        let lost_pkts = self.cur_lost_pkts.saturating_add(self.prev_lost_pkts);
+        // One stray packet on a quiet link is not a high-loss signal; two or
+        // more lost packets above the policer percentage are always congestion,
+        // even for small flows below the old fixed 5 KiB byte floor.
+        if lost_pkts < 2 {
+            return false;
+        }
+        let total = lost.saturating_add(self.cur_acked.saturating_add(self.prev_acked));
+        lost.saturating_mul(100) >= total.saturating_mul(POLICER_LOSS_PCT)
+    }
+
+    fn rotate(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.bucket_start);
+        if elapsed >= LOSS_BUCKET * 2 {
+            self.prev_acked = 0;
+            self.prev_lost = 0;
+            self.prev_lost_pkts = 0;
+            self.cur_acked = 0;
+            self.cur_lost = 0;
+            self.cur_lost_pkts = 0;
+            self.bucket_start = now;
+        } else if elapsed >= LOSS_BUCKET {
+            self.prev_acked = self.cur_acked;
+            self.prev_lost = self.cur_lost;
+            self.prev_lost_pkts = self.cur_lost_pkts;
+            self.cur_acked = 0;
+            self.cur_lost = 0;
+            self.cur_lost_pkts = 0;
+            self.bucket_start = now;
+        }
+    }
+}
+
+/// Factory for [`WirelessBbr3`].
+#[derive(Debug, Clone, Default)]
+pub struct WirelessBbr3Config {
+    inner: Arc<Bbr3Config>,
+}
+
+impl ControllerFactory for WirelessBbr3Config {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let inner = Arc::clone(&self.inner).build(now, current_mtu);
+        Box::new(WirelessBbr3::new(inner, now))
+    }
+}
+
+/// BBRv3 wrapper with flat-RTT random-loss shielding and an uncongested floor.
+#[derive(Debug)]
+pub struct WirelessBbr3 {
+    inner: Box<dyn Controller>,
+    min_rtt: SlidingMinRtt,
+    latest_rtt: Option<Duration>,
+    seen_ack_batch: bool,
+    loss: SlidingLoss,
+    persistent_congested: bool,
+    ecn_marked_at: Option<Instant>,
+    last_loss_forwarded: bool,
+    prev_inner_cwnd: u64,
+    probe_rtt_drain_until: Option<Instant>,
+}
+
+impl Clone for WirelessBbr3 {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone_box(),
+            min_rtt: self.min_rtt.clone(),
+            latest_rtt: self.latest_rtt,
+            seen_ack_batch: self.seen_ack_batch,
+            loss: self.loss.clone(),
+            persistent_congested: self.persistent_congested,
+            ecn_marked_at: self.ecn_marked_at,
+            last_loss_forwarded: self.last_loss_forwarded,
+            prev_inner_cwnd: self.prev_inner_cwnd,
+            probe_rtt_drain_until: self.probe_rtt_drain_until,
+        }
+    }
+}
+
+impl WirelessBbr3 {
+    fn new(inner: Box<dyn Controller>, now: Instant) -> Self {
+        let prev_inner_cwnd = inner.window();
+        Self {
+            inner,
+            min_rtt: SlidingMinRtt::new(now),
+            latest_rtt: None,
+            seen_ack_batch: false,
+            loss: SlidingLoss::new(now),
+            persistent_congested: false,
+            ecn_marked_at: None,
+            last_loss_forwarded: false,
+            prev_inner_cwnd,
+            probe_rtt_drain_until: None,
+        }
+    }
+
+    fn has_rtt_sample(&self) -> bool {
+        self.latest_rtt.is_some() && self.min_rtt.min().is_some()
+    }
+
+    fn is_rtt_inflated(&self) -> bool {
+        let (Some(latest), Some(min)) = (self.latest_rtt, self.min_rtt.min()) else {
+            return false;
+        };
+        let slack = (min / 4).max(MIN_INFLATE_SLACK);
+        latest > min.saturating_add(slack)
+    }
+
+    fn is_congested(&self) -> bool {
+        // Unknown/stale RTT evidence is never proof of random wireless loss:
+        // fail closed so loss reaches BBRv3 until a real sample establishes a baseline.
+        self.persistent_congested
+            || self.ecn_marked_at.is_some()
+            || !self.has_rtt_sample()
+            || self.is_rtt_inflated()
+            || self.loss.is_high_loss()
+    }
+
+    /// Bytes/s floor, bounded by the currently measured bandwidth so a low-rate
+    /// link is never paced above its own estimate. `None`/zero estimate disables
+    /// the floor rather than fabricating capacity.
+    fn floor_pacing_rate(&self) -> u64 {
+        let measured = self
+            .inner
+            .metrics()
+            .bandwidth_estimate
+            .filter(|&bps| bps > 0)
+            .map(|bps| (bps / 8).max(1));
+        measured.map_or(0, |rate| FLOOR_BYTES_PER_SEC.min(rate))
+    }
+
+    fn should_apply_floor(&self) -> bool {
+        !self.is_congested() && self.probe_rtt_drain_until.is_none() && self.floor_pacing_rate() > 0
+    }
+
+    fn clamped_floor_rtt(&self) -> Duration {
+        self.min_rtt
+            .min()
+            .unwrap_or(MIN_FLOOR_RTT)
+            .clamp(MIN_FLOOR_RTT, MAX_FLOOR_RTT)
+    }
+
+    fn floor_cwnd(&self) -> u64 {
+        let rate = self.floor_pacing_rate();
+        if rate == 0 {
+            return 0;
+        }
+        let rtt = self.clamped_floor_rtt();
+        // 2 * BDP at the effective floor rate (matching BBR's default cwnd_gain = 2.0),
+        // scaled down on low-rate links and clamped to [4 packets, 96 KB].
+        let bdp2 = (u128::from(rate) * rtt.as_millis() * 2 / 1000) as u64;
+        let min = ((u128::from(MIN_FLOOR_CWND) * u128::from(rate)
+            / u128::from(FLOOR_BYTES_PER_SEC)) as u64)
+            .max(MIN_FLOOR_WINDOW);
+        bdp2.clamp(min, MAX_FLOOR_CWND)
+    }
+
+    fn update_probe_rtt_drain(&mut self, now: Instant) {
+        if self.probe_rtt_drain_until.is_some_and(|until| now >= until) {
+            self.probe_rtt_drain_until = None;
+        }
+        let cur = self.inner.window();
+        let prev = self.prev_inner_cwnd;
+        self.prev_inner_cwnd = cur;
+        if self.probe_rtt_drain_until.is_some() {
+            if cur > prev {
+                self.probe_rtt_drain_until = None;
+            }
+        } else if !self.is_congested()
+            && prev > 0
+            && cur < self.floor_cwnd()
+            && cur <= prev * 3 / 4
+        {
+            // BBRv3 just cut cwnd sharply while uncongested (ProbeRTT entry): temporarily
+            // step aside so in-flight can genuinely drain to probe_rtt_cwnd and refresh min_rtt.
+            self.probe_rtt_drain_until =
+                Some(now + Duration::from_millis(250) + self.clamped_floor_rtt() * 2);
+        }
+    }
+}
+
+impl Controller for WirelessBbr3 {
+    fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
+        self.loss.rotate(now);
+        if self.probe_rtt_drain_until.is_some_and(|until| now >= until) {
+            self.probe_rtt_drain_until = None;
+        }
+        self.inner.on_packet_sent(now, bytes, pn);
+    }
+
+    fn on_cwnd_limited(&mut self) {
+        self.inner.on_cwnd_limited();
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.persistent_congested = false;
+        if self.ecn_marked_at.is_some_and(|marked| sent > marked) {
+            self.ecn_marked_at = None;
+        }
+        // `noq-proto` updates `rtt` right after `on_end_acks`, so skip batch 0 to avoid
+        // recording `initial_rtt` before the first real `ack_delay`-adjusted sample exists.
+        if self.seen_ack_batch {
+            let srtt = rtt.get();
+            if !srtt.is_zero() {
+                self.min_rtt.record(now, srtt);
+                self.latest_rtt = Some(srtt);
+            }
+        }
+        self.loss.record_ack(now, bytes);
+        self.inner.on_ack(now, sent, bytes, pn, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.seen_ack_batch = true;
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        self.update_probe_rtt_drain(now);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        if is_persistent_congestion {
+            self.persistent_congested = true;
+        }
+        if is_ecn {
+            self.ecn_marked_at = Some(now);
+            self.last_loss_forwarded = true;
+        }
+        self.inner.on_congestion_event(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            largest_lost_pn,
+        );
+        self.prev_inner_cwnd = self.inner.window();
+    }
+
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
+        self.loss.record_loss(now, u64::from(lost_bytes));
+        if self.is_congested() {
+            self.last_loss_forwarded = true;
+            self.inner.on_packet_lost(lost_bytes, pn, now);
+        } else {
+            self.last_loss_forwarded = false;
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if self.last_loss_forwarded {
+            self.last_loss_forwarded = false;
+            self.inner.on_spurious_congestion_event();
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn on_ack_frequency_update(
+        &mut self,
+        ack_eliciting_threshold: u64,
+        requested_max_ack_delay: Duration,
+    ) {
+        self.inner
+            .on_ack_frequency_update(ack_eliciting_threshold, requested_max_ack_delay);
+    }
+
+    fn window(&self) -> u64 {
+        let w = self.inner.window();
+        if self.should_apply_floor() {
+            w.max(self.floor_cwnd())
+        } else {
+            w
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = self.inner.metrics();
+        if self.should_apply_floor() {
+            m.congestion_window = m.congestion_window.max(self.floor_cwnd());
+            let floor = self.floor_pacing_rate();
+            if floor > 0 {
+                m.pacing_rate = Some(m.pacing_rate.unwrap_or(0).max(floor));
+            }
+        }
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        // No RTT or bandwidth evidence yet: retain BBRv3's initial window.
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    struct StubController {
+        cwnd: u64,
+        pacing: u64,
+        bw: Option<u64>,
+        lost_forwarded: u64,
+        spurious_forwarded: u64,
+        next_end_acks_cwnd: Option<u64>,
+    }
+
+    impl StubController {
+        fn new(cwnd: u64, pacing: u64, bw: Option<u64>) -> Self {
+            Self {
+                cwnd,
+                pacing,
+                bw,
+                lost_forwarded: 0,
+                spurious_forwarded: 0,
+                next_end_acks_cwnd: None,
+            }
+        }
+    }
+
+    impl Controller for StubController {
+        fn on_end_acks(
+            &mut self,
+            _now: Instant,
+            _in_flight: u64,
+            _app_limited: bool,
+            _largest_packet_num_acked: Option<u64>,
+        ) {
+            if let Some(next) = self.next_end_acks_cwnd.take() {
+                self.cwnd = next;
+            }
+        }
+
+        fn on_congestion_event(
+            &mut self,
+            _now: Instant,
+            _sent: Instant,
+            is_persistent_congestion: bool,
+            is_ecn: bool,
+            _lost_bytes: u64,
+            _largest_lost_pn: u64,
+        ) {
+            if is_persistent_congestion || is_ecn {
+                self.cwnd = 5520;
+            }
+        }
+
+        fn on_packet_lost(&mut self, _lost_bytes: u16, _pn: u64, _now: Instant) {
+            self.lost_forwarded += 1;
+            self.cwnd = (self.cwnd * 7 / 10).max(5520);
+        }
+
+        fn on_spurious_congestion_event(&mut self) {
+            self.spurious_forwarded += 1;
+        }
+
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+        fn window(&self) -> u64 {
+            self.cwnd
+        }
+
+        fn metrics(&self) -> ControllerMetrics {
+            let mut m = ControllerMetrics::default();
+            m.congestion_window = self.cwnd;
+            m.pacing_rate = Some(self.pacing);
+            m.bandwidth_estimate = self.bw;
+            m
+        }
+
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            14_400
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    #[test]
+    fn flat_rtt_random_loss_is_shielded_and_preserves_measured_bw() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(5520, 50_000, Some(20_000_000))), t0);
+
+        // 80 ms flat RTT, 200 KB acked, 6 * 1200 = 7200 B lost (~3.5% < 10%).
+        cc.latest_rtt = Some(Duration::from_millis(80));
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.loss.record_ack(t0, 200_000);
+        for pn in 0..6u64 {
+            cc.on_packet_lost(1200, pn, t0 + Duration::from_millis(10));
+        }
+
+        assert!(!cc.is_congested());
+        // Floor at 80 ms: 2 * 250_000 * 0.08 = 40_000 bytes.
+        assert_eq!(cc.window(), 40_000);
+        let m = cc.metrics();
+        assert_eq!(m.congestion_window, 40_000);
+        assert_eq!(m.pacing_rate, Some(FLOOR_BYTES_PER_SEC));
+        // Measured bandwidth_estimate must NOT be inflated by the floor.
+        assert_eq!(m.bandwidth_estimate, Some(20_000_000));
+
+        let inner = cc.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 0);
+    }
+
+    #[test]
+    fn inflated_rtt_or_high_policer_loss_forwards_and_rotates_on_idle_send() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(500_000))), t0);
+
+        // Establish 80 ms min RTT, then inflate to 120 ms (> 80 + 25 = 105 ms).
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(120));
+        cc.loss.record_ack(t0, 100_000);
+        cc.on_packet_lost(1200, 1, t0 + Duration::from_millis(20));
+
+        assert!(cc.is_congested());
+        assert_eq!(cc.window(), 70_000);
+
+        // Even with flat RTT, >=10% policer loss triggers congestion forwarding.
+        let mut policer = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(20_000_000))), t0);
+        policer.min_rtt.record(t0, Duration::from_millis(80));
+        policer.latest_rtt = Some(Duration::from_millis(80));
+        policer.loss.record_ack(t0, 40_000);
+        for pn in 0..8u64 {
+            policer.on_packet_lost(1200, pn, t0 + Duration::from_millis(20));
+        }
+        assert!(policer.is_congested());
+        assert!(policer.window() < 40_000);
+
+        // After >1 s idle gap, the next send rotates out stale high-loss buckets.
+        policer.on_packet_sent(t0 + Duration::from_millis(1200), 1200, 99);
+        assert!(!policer.is_congested());
+        assert_eq!(policer.window(), 40_000);
+    }
+
+    #[test]
+    fn probe_rtt_drain_bypasses_floor_until_restore_or_expiry() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(20_000_000))), t0);
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(80));
+
+        // Simulate BBRv3 entering ProbeRTT: cwnd drops sharply below floor while uncongested.
+        let mut stub = StubController::new(100_000, 50_000, Some(20_000_000));
+        stub.next_end_acks_cwnd = Some(10_000);
+        cc.inner = Box::new(stub);
+        cc.on_end_acks(t0 + Duration::from_millis(100), 10_000, false, Some(10));
+
+        assert!(!cc.is_congested());
+        assert_eq!(cc.window(), 10_000);
+        assert_eq!(cc.metrics().pacing_rate, Some(50_000));
+
+        // Once BBRv3 exits ProbeRTT and raises cwnd, the floor re-engages immediately.
+        let mut restored = StubController::new(10_000, 50_000, Some(20_000_000));
+        restored.next_end_acks_cwnd = Some(20_000);
+        cc.inner = Box::new(restored);
+        cc.on_end_acks(t0 + Duration::from_millis(300), 10_000, false, Some(11));
+        assert_eq!(cc.window(), 40_000);
+
+        // If inner stays low, the drain window still expires after 250ms + 2*rtt (410ms).
+        let mut stuck = StubController::new(100_000, 50_000, Some(20_000_000));
+        stuck.next_end_acks_cwnd = Some(10_000);
+        cc.inner = Box::new(stuck);
+        cc.prev_inner_cwnd = 100_000;
+        let t_enter = t0 + Duration::from_secs(1);
+        cc.on_end_acks(t_enter, 10_000, false, Some(12));
+        assert_eq!(cc.window(), 10_000);
+        cc.on_packet_sent(t_enter + Duration::from_millis(500), 1200, 13);
+        assert_eq!(cc.window(), 40_000);
+    }
+
+    #[test]
+    fn spurious_congestion_event_suppressed_after_shielded_loss() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, None)), t0);
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(80));
+        cc.loss.record_ack(t0, 200_000);
+
+        // Shielded random loss must NOT forward a subsequent spurious congestion undo.
+        cc.on_packet_lost(1200, 1, t0 + Duration::from_millis(10));
+        cc.on_spurious_congestion_event();
+
+        // Inflated-RTT real loss DOES forward spurious undo once.
+        cc.latest_rtt = Some(Duration::from_millis(140));
+        cc.on_packet_lost(1200, 2, t0 + Duration::from_millis(20));
+        cc.on_spurious_congestion_event();
+        cc.on_spurious_congestion_event();
+
+        let inner = cc.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 1);
+        assert_eq!(inner.spurious_forwarded, 1);
+    }
+
+    #[test]
+    fn persistent_congestion_and_ecn_disable_floor_immediately() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(500_000))), t0);
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(80));
+
+        cc.on_congestion_event(t0, t0, true, false, 1200, 1);
+        cc.on_packet_lost(1200, 1, t0 + Duration::from_millis(1));
+        assert!(cc.is_congested());
+        assert_eq!(cc.window(), 5520);
+        let inner = cc.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 1);
+
+        // ECN disables the floor immediately as well and forwards subsequent loss.
+        let mut ecn = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(500_000))), t0);
+        ecn.min_rtt.record(t0, Duration::from_millis(80));
+        ecn.latest_rtt = Some(Duration::from_millis(80));
+        ecn.on_congestion_event(t0 + Duration::from_millis(50), t0, false, true, 0, 2);
+        ecn.on_packet_lost(1200, 2, t0 + Duration::from_millis(51));
+        assert!(ecn.is_congested());
+        assert_eq!(ecn.window(), 5520);
+        let inner = ecn.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 1);
+    }
+
+    #[test]
+    fn production_factory_builds_wrapper_and_still_forwards_real_congestion() {
+        let t0 = Instant::now();
+        let factory = Arc::new(WirelessBbr3Config::default());
+        let boxed = factory.build(t0, 1200);
+        let mut cc = boxed.into_any().downcast::<WirelessBbr3>().unwrap();
+
+        assert!(cc.initial_window() > 0);
+        // Replace the real BBRv3 inner only to observe forwarding deterministically.
+        cc.inner = Box::new(StubController::new(5520, 50_000, Some(20_000_000)));
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(80));
+        cc.loss.record_ack(t0, 200_000);
+
+        // 7200 B lost (~3.5% < 10%) on flat RTT stays shielded and floor holds.
+        for pn in 0..6u64 {
+            cc.on_packet_lost(1200, pn, t0 + Duration::from_millis(10));
+        }
+        assert!(!cc.is_congested());
+        assert_eq!(cc.window(), 40_000);
+
+        // Bursting past 10% forwards to BBRv3 and drops the floor.
+        for pn in 6..30u64 {
+            cc.on_packet_lost(1200, pn, t0 + Duration::from_millis(20));
+        }
+        assert!(cc.is_congested());
+        cc.on_congestion_event(t0 + Duration::from_millis(25), t0, true, false, 1200, 30);
+        assert_eq!(cc.window(), 5520);
+        let inner = cc.inner.into_any().downcast::<StubController>().unwrap();
+        assert!(inner.lost_forwarded > 0);
+    }
+
+    #[test]
+    fn unknown_rtt_never_shields_loss_or_applies_floor() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 50_000, Some(20_000_000))), t0);
+        assert!(cc.is_congested(), "no RTT sample is unknown, not wireless random loss");
+        assert_eq!(cc.window(), 100_000);
+        assert_eq!(cc.metrics().pacing_rate, Some(50_000));
+        cc.on_packet_lost(1200, 1, t0 + Duration::from_millis(10));
+        assert!(cc.is_congested());
+        let inner = cc.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 1);
+    }
+
+    #[test]
+    fn small_high_ratio_loss_forwards_and_lone_packet_stays_shielded() {
+        let t0 = Instant::now();
+        // 2 lost packets against 1 ack packet (~66%) is high loss even though the
+        // byte total (2400 B) is below the old fixed 5 KiB threshold.
+        let mut small = WirelessBbr3::new(Box::new(StubController::new(50_000, 50_000, Some(20_000_000))), t0);
+        small.min_rtt.record(t0, Duration::from_millis(80));
+        small.latest_rtt = Some(Duration::from_millis(80));
+        small.loss.record_ack(t0, 1200);
+        small.on_packet_lost(1200, 1, t0 + Duration::from_millis(10));
+        small.on_packet_lost(1200, 2, t0 + Duration::from_millis(20));
+        assert!(small.is_congested());
+        assert_eq!(small.metrics().pacing_rate, Some(50_000));
+        assert!(small.window() < 40_000);
+
+        // A single stray loss on a quiet link remains shielded.
+        let mut one = WirelessBbr3::new(Box::new(StubController::new(5520, 50_000, Some(20_000_000))), t0);
+        one.min_rtt.record(t0, Duration::from_millis(80));
+        one.latest_rtt = Some(Duration::from_millis(80));
+        one.loss.record_ack(t0, 200_000);
+        one.on_packet_lost(1200, 1, t0 + Duration::from_millis(10));
+        assert!(!one.is_congested());
+        assert_eq!(one.window(), 40_000);
+        let inner = one.inner.into_any().downcast::<StubController>().unwrap();
+        assert_eq!(inner.lost_forwarded, 0);
+    }
+
+    #[test]
+    fn uncongested_floor_is_bounded_by_measured_bandwidth() {
+        let t0 = Instant::now();
+        // 400 kbps measured (50 kB/s): floor must not pace at 2 Mbps or inflate 32 KiB.
+        let mut low = WirelessBbr3::new(Box::new(StubController::new(4_000, 40_000, Some(400_000))), t0);
+        low.min_rtt.record(t0, Duration::from_millis(80));
+        low.latest_rtt = Some(Duration::from_millis(80));
+        assert!(!low.is_congested());
+        let m = low.metrics();
+        assert_eq!(m.bandwidth_estimate, Some(400_000));
+        assert_eq!(m.pacing_rate, Some(50_000));
+        assert_eq!(m.congestion_window, 8_000);
+        assert_eq!(low.window(), 8_000);
+
+        // 20 Mbps measured: floor is capped to its nominal 2 Mbps / 40 KiB at 80 ms.
+        let mut high = WirelessBbr3::new(Box::new(StubController::new(4_000, 50_000, Some(20_000_000))), t0);
+        high.min_rtt.record(t0, Duration::from_millis(80));
+        high.latest_rtt = Some(Duration::from_millis(80));
+        assert_eq!(high.metrics().pacing_rate, Some(FLOOR_BYTES_PER_SEC));
+        assert_eq!(high.window(), 40_000);
+
+        // No bandwidth estimate yet: no fabricated floor.
+        let mut none = WirelessBbr3::new(Box::new(StubController::new(4_000, 50_000, None)), t0);
+        none.min_rtt.record(t0, Duration::from_millis(80));
+        none.latest_rtt = Some(Duration::from_millis(80));
+        assert_eq!(none.window(), 4_000);
+        assert_eq!(none.metrics().pacing_rate, Some(50_000));
+    }
+
+    #[test]
+    fn congestion_recovery_reengages_floor_only_after_rtt_normalizes() {
+        let t0 = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(8_000, 50_000, Some(20_000_000))), t0);
+        cc.min_rtt.record(t0, Duration::from_millis(80));
+        cc.latest_rtt = Some(Duration::from_millis(80));
+        assert_eq!(cc.window(), 40_000);
+        assert_eq!(cc.metrics().pacing_rate, Some(FLOOR_BYTES_PER_SEC));
+
+        // Queueing delay inflation is real congestion: floor off, inner BBR exposed.
+        cc.latest_rtt = Some(Duration::from_millis(140));
+        assert!(cc.is_congested());
+        assert_eq!(cc.window(), 8_000);
+        assert_eq!(cc.metrics().pacing_rate, Some(50_000));
+
+        // Recovery to the baseline re-enables the floor without inflating the estimate.
+        cc.latest_rtt = Some(Duration::from_millis(80));
+        assert!(!cc.is_congested());
+        assert_eq!(cc.window(), 40_000);
+        assert_eq!(cc.metrics().bandwidth_estimate, Some(20_000_000));
+    }
+
+    #[test]
+    fn multipath_controller_instances_keep_independent_rtt_and_floor_state() {
+        let t0 = Instant::now();
+        let mut congested = WirelessBbr3::new(Box::new(StubController::new(8_000, 50_000, Some(20_000_000))), t0);
+        let mut healthy = WirelessBbr3::new(Box::new(StubController::new(8_000, 50_000, Some(20_000_000))), t0);
+        for cc in [&mut congested, &mut healthy] {
+            cc.min_rtt.record(t0, Duration::from_millis(80));
+            cc.latest_rtt = Some(Duration::from_millis(80));
+        }
+        congested.latest_rtt = Some(Duration::from_millis(160));
+        assert!(congested.is_congested());
+        assert_eq!(congested.window(), 8_000);
+        assert!(!healthy.is_congested());
+        assert_eq!(healthy.window(), 40_000);
+        assert_eq!(healthy.metrics().pacing_rate, Some(FLOOR_BYTES_PER_SEC));
+        let clone = healthy.clone();
+        assert_eq!(clone.window(), 40_000);
+    }
+}

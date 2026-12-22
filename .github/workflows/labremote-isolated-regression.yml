@@ -1,7 +1,7 @@
-name: LabRemote v0.1.0 audit repair regression
+name: LabRemote v0.1.0 closure regression
 "on":
   push:
-    branches: [codex/labremote-v010-audit-fix-20261222]
+    branches: [codex/labremote-v010-closure-20261222]
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Shared Rust regression
         run: cargo test --locked -p rc-net -p rc-proto -p rc-stream -p rc-viewer -- --test-threads=2
+      - name: Verify native congestion controller on isolated runner
+        run: cargo test --locked -p rc-net net::tests::session_and_lobby_transports_use_native_bbr3 -- --exact
       - name: Batch enrollment regression (five isolated runs)
         shell: pwsh
         run: |

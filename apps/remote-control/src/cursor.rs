@@ -35,16 +35,16 @@ use windows::{
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateIconIndirect,
                 DI_NORMAL, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
-                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND,
-                IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, LoadCursorW,
-                SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
+                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
+                IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+                IsIconic, LoadCursorW, SM_CXCURSOR,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
             },
         },
     },
     core::{PWSTR, s, w},
 };
-use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_USERS, HKEY};
+use crate::reg::{HKEY_CURRENT_USER, HKEY_USERS, Key};
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
@@ -238,25 +238,19 @@ fn token_user_sid_string(tok: HANDLE) -> Option<String> {
     }
 }
 
-/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+/// Opens the active console user's `Control Panel\Cursors` registry key.
 /// Works both from SYSTEM service `helper` (via `WTSQueryUserToken` -> `HKEY_USERS\<SID>`)
 /// and from a regular user process (`HKEY_CURRENT_USER`).
-pub fn read_console_cursor_base_size() -> u32 {
-    let reg_read = |root: HKEY, path: &str| -> Option<u32> {
-        let key = Key::open(root, path).ok()?;
-        let v: u32 = key.dword("CursorBaseSize").ok()?;
-        Some(v.clamp(32, 256))
-    };
-
+fn open_console_cursors_key() -> Option<Key> {
     unsafe {
         let mut tok = HANDLE::default();
         if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut tok).is_ok() {
             let sid = token_user_sid_string(tok);
             let _ = CloseHandle(tok);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
         let mut own = HANDLE::default();
@@ -264,14 +258,29 @@ pub fn read_console_cursor_base_size() -> u32 {
             let sid = token_user_sid_string(own);
             let _ = CloseHandle(own);
             if let Some(sid) = sid
-                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+                && let Ok(key) = Key::open(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
             {
-                return v;
+                return Some(key);
             }
         }
     }
 
-    reg_read(HKEY_CURRENT_USER, r"Control Panel\Cursors").unwrap_or(32)
+    Key::open(HKEY_CURRENT_USER, r"Control Panel\Cursors").ok()
+}
+
+/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+pub fn read_console_cursor_base_size() -> u32 {
+    open_console_cursors_key()
+        .and_then(|key| key.dword("CursorBaseSize").ok())
+        .map(|v| v.clamp(32, 256))
+        .unwrap_or(32)
+}
+
+/// Only annotate the cursor Windows already supplied. The watcher can run as SYSTEM:
+/// never resolve or reopen cursor image paths from the interactive user's theme.
+fn set_captured_display_size(img: &mut CursorImage, sys_metric: u32, mon_metric: u32, base_size: u32) {
+    (img.disp_w, img.disp_h) =
+        compute_host_physical_cursor_size(img.width, img.height, sys_metric, mon_metric, base_size);
 }
 
 fn cursor_dpi_metrics(pt: POINT) -> (u32, u32) {
@@ -671,7 +680,6 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     .into_iter()
     .filter_map(|id| unsafe { LoadCursorW(None, id) }.ok())
     .collect();
-
     const DESKTOP_FOLLOW_TTL: Duration = Duration::from_millis(250);
     const BASE_SIZE_TTL: Duration = Duration::from_secs(5);
     const MOUSE_PRESENT_TTL: Duration = Duration::from_secs(5);
@@ -860,19 +868,11 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
                     let Some(img) = read(a) else { continue };
                     (a, img)
                 };
-                let (disp_w, disp_h) = compute_host_physical_cursor_size(
-                    img.width,
-                    img.height,
-                    sys_metric,
-                    mon_metric,
-                    base_size,
-                );
-                img.disp_w = disp_w;
-                img.disp_h = disp_h;
                 let is_ibeam = ibeam_cursor.is_some_and(|ib| ib == cursor_h)
                     || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
                 let is_interactive = interactive_cursors.iter().any(|&ic| ic == cursor_h);
                 let is_arrow = arrow_cursor.is_some_and(|a| a == cursor_h);
+                set_captured_display_size(&mut img, sys_metric, mon_metric, base_size);
                 let meta_kind = if is_ibeam {
                     2u8
                 } else if is_interactive {
@@ -970,6 +970,20 @@ mod tests {
             unsafe { DestroyCursor(built) }.unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captured_cursor_preserves_original_pixels_and_hotspot_at_high_dpi() {
+        let original = mono(32, 32);
+        let mut captured = original.clone();
+        set_captured_display_size(&mut captured, 32, 48, 32);
+        assert_eq!((captured.disp_w, captured.disp_h), (48, 48));
+        let visible = scale_image(&captured, captured.disp_w, captured.disp_h);
+        assert_eq!((visible.hot_x, visible.hot_y), (2, 3));
+        // Everything except display metadata must match the handle we sampled.
+        captured.disp_w = original.disp_w;
+        captured.disp_h = original.disp_h;
+        assert_eq!(captured, original);
     }
 
     #[test]

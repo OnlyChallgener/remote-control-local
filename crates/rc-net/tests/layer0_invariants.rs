@@ -605,6 +605,7 @@ fn run_symmetric_orientation(throttled_id: u32, healthy_id: u32) -> (RefereeDeci
             alive: true,
             verified: true,
             rtt: Duration::from_millis(15),
+            route_group: Default::default(),
         },
         PathCandidate {
             id: healthy_id,
@@ -612,6 +613,7 @@ fn run_symmetric_orientation(throttled_id: u32, healthy_id: u32) -> (RefereeDeci
             alive: true,
             verified: true,
             rtt: Duration::from_millis(45),
+            route_group: Default::default(),
         },
     ];
     let demand = ActiveDemand {
@@ -706,6 +708,7 @@ fn invariant_3_load_evidence_symmetric_path_switching() {
             alive: true,
             verified: true,
             rtt: Duration::from_millis(45),
+            route_group: Default::default(),
         },
         PathCandidate {
             id: 2,
@@ -713,6 +716,7 @@ fn invariant_3_load_evidence_symmetric_path_switching() {
             alive: true,
             verified: true,
             rtt: Duration::from_millis(15),
+            route_group: Default::default(),
         },
     ];
     let idle = ActiveDemand {

@@ -1600,49 +1600,57 @@ async fn apply_referee_decision(
     conn: &Connection,
     tasks: &ConnTasks,
     prev_active: u32,
-    decision: RefereeDecision,
+    mut decision: RefereeDecision,
+    referee: &mut PathReferee,
 ) {
-    match decision {
-        RefereeDecision::Keep => {}
-        RefereeDecision::Failover { epoch, path_id, reason }
-        | RefereeDecision::StartTrial { epoch, path_id, reason }
-        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
-            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
-                .then(|| PathId::from(prev_active));
-            let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
-            let _ = tasks.rx_ev_tx.send(RxEvent::ExpectPathEpoch(u64::from(epoch)));
-            let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                ?decision,
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee transition"
-            );
+    loop {
+        match decision {
+            RefereeDecision::Reconnect { reason } => conn.close(0u32.into(), reason.as_bytes()),
+            RefereeDecision::Keep => {}
+            RefereeDecision::Failover { epoch, path_id, reason }
+            | RefereeDecision::StartTrial { epoch, path_id, reason }
+            | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
+                let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
+                    .then(|| PathId::from(prev_active));
+                if !line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await {
+                    decision = referee.on_nomination_ack(Instant::now(), epoch, false);
+                    continue;
+                }
+                let _ = tasks.rx_ev_tx.send(RxEvent::ExpectPathEpoch(u64::from(epoch)));
+                let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
+                let open_paths: Vec<_> = conn
+                    .paths()
+                    .iter()
+                    .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                    .collect();
+                tracing::info!(
+                    target: "path_referee",
+                    ?decision,
+                    epoch,
+                    path_id,
+                    reason,
+                    ?open_paths,
+                    "path_referee transition"
+                );
+            }
+            RefereeDecision::CommitTrial { epoch, path_id, reason } => {
+                let open_paths: Vec<_> = conn
+                    .paths()
+                    .iter()
+                    .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
+                    .collect();
+                tracing::info!(
+                    target: "path_referee",
+                    decision = "CommitTrial",
+                    epoch,
+                    path_id,
+                    reason,
+                    ?open_paths,
+                    "path_referee commit"
+                );
+            }
         }
-        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                decision = "CommitTrial",
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee commit"
-            );
-        }
+        break;
     }
 }
 
@@ -1799,19 +1807,6 @@ async fn run_session(
     tokio::pin!(silence);
 
     loop {
-        enum LoopEvent {
-            Inbound(Option<Msg>),
-            Aux(Msg),
-            Outbound(Option<Msg>),
-            Clipboard(Option<(u8, Vec<u8>)>),
-            SwitchRoute(Option<bool>),
-            Delivery(DeliverySnapshot),
-            DecoderStalled(u32, u32),
-            RefereeTick,
-            CodecFallback,
-            Watch,
-        }
-
         let picture_due = tasks.first_video.deadline(
             consent || paused || peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY,
             hint, tokio::time::Instant::now(),
@@ -1831,15 +1826,7 @@ async fn run_session(
             Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
-        let mut pending_route = None;
-        let ev = match ev {
-            LoopEvent::Watch | LoopEvent::CodecFallback if conn.close_reason().is_some() => LoopEvent::Inbound(None),
-            LoopEvent::SwitchRoute(Some(want)) if conn.close_reason().is_some() => {
-                pending_route = Some(want);
-                LoopEvent::Inbound(None)
-            }
-            ev => ev,
-        };
+        let (ev, mut pending_route) = arbitrate_session_event(ev, || conn.close_reason().is_some());
         let was_inhibited = consent || paused;
         let was_inbound = matches!(&ev, LoopEvent::Inbound(Some(_)));
         if was_inbound {
@@ -1893,7 +1880,7 @@ async fn run_session(
                         tokio::time::Instant::now().saturating_duration_since(last_heard)
                             < Duration::from_secs(2);
                     let decision = referee.on_delivery(Instant::now(), snap);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision, &mut referee).await;
                 }
             }
             LoopEvent::RefereeTick => {
@@ -1905,7 +1892,7 @@ async fn run_session(
                     let demand = ActiveDemand { demanded_bps, active };
                     let prev_active = referee.active_path();
                     let decision = referee.tick(Instant::now(), &candidates, demand);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision, &mut referee).await;
                 }
             }
             LoopEvent::CodecFallback => {
@@ -2270,7 +2257,7 @@ async fn run_session(
                     {
                         let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
                     }
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
+                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision, &mut referee).await;
                 }
                 _ => {}
             },
@@ -2389,6 +2376,32 @@ async fn run_session(
         cb.on_session_state(token, "disconnected", &reason);
     }
     line.close().await;
+}
+
+enum LoopEvent {
+    Inbound(Option<Msg>),
+    Aux(Msg),
+    Outbound(Option<Msg>),
+    Clipboard(Option<(u8, Vec<u8>)>),
+    SwitchRoute(Option<bool>),
+    Delivery(DeliverySnapshot),
+    DecoderStalled(u32, u32),
+    RefereeTick,
+    CodecFallback,
+    Watch,
+}
+
+// An event queued on an already-closed connection must not overwrite its close
+// reason. In particular a path-rollback redial can coincide with a decoder deadline.
+fn arbitrate_session_event(event: LoopEvent, is_closed: impl FnOnce() -> bool) -> (LoopEvent, Option<bool>) {
+    if matches!(event, LoopEvent::Watch | LoopEvent::CodecFallback | LoopEvent::DecoderStalled(..) | LoopEvent::SwitchRoute(Some(_)))
+        && is_closed()
+    {
+        let route = if let LoopEvent::SwitchRoute(want) = event { want } else { None };
+        (LoopEvent::Inbound(None), route)
+    } else {
+        (event, None)
+    }
 }
 
 /// Close the exact failed transport first: this releases the host's gated sender even
@@ -2942,6 +2955,27 @@ mod tests {
         assert_eq!(px(&out, 2)[3], 185);
         assert_eq!(px(&out, 4)[3], 185);
         assert_eq!(px(&out, 6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn queued_decode_timeout_defers_to_transport_close_but_live_timeout_stays_terminal() {
+        let ev = || LoopEvent::DecoderStalled(4, 7);
+        assert!(matches!(arbitrate_session_event(ev(), || false), (LoopEvent::DecoderStalled(4, 7), None)));
+        for (reason, cancelled, expected) in [
+            (ConnectionError::LocallyClosed, false, Some(Rejoin::Lost)), // path rollback exhausted
+            (ConnectionError::LocallyClosed, true, None), // explicit cancel never redials
+            (app_close(CLOSE_HANDOFF), false, Some(Rejoin::Handoff)),
+            (app_close(CLOSE_DENIED), false, None), // must not mask a terminal peer close
+        ] {
+            let (event, route) = arbitrate_session_event(ev(), || true);
+            assert!(matches!(event, LoopEvent::Inbound(None)));
+            assert_eq!(route, None);
+            assert_eq!(active_rejoin(Some(&reason), cancelled), expected);
+        }
+        assert!(matches!(arbitrate_session_event(LoopEvent::SwitchRoute(Some(true)), || true),
+            (LoopEvent::Inbound(None), Some(true))));
+        assert!(matches!(arbitrate_session_event(LoopEvent::Inbound(Some(Msg::Waiting)), || panic!("not a timer")),
+            (LoopEvent::Inbound(Some(Msg::Waiting)), None)));
     }
 
     #[test]

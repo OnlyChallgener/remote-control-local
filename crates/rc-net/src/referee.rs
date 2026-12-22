@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SIBLING_OBSERVATION: Duration = Duration::from_secs(2);
+const RECOVERY_ATTEMPTS: u8 = 3;
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
 const MEDIA_START_TIMEOUT: Duration = Duration::from_millis(1200);
 const TRIAL_EVAL_DURATION: Duration = Duration::from_millis(1500);
@@ -39,6 +41,28 @@ pub struct PathCandidate {
     pub alive: bool,
     pub verified: bool,
     pub rtt: Duration,
+    /// Hint for pacing tests of possible IPv6 aliases, never proof of identical egress.
+    pub route_group: RouteGroup,
+}
+
+/// Best-effort alias hint. Even the same concrete local address can have multiple
+/// upstream routes. This value must never exclude a fallback or dead-path escape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RouteGroup {
+    source: [u8; 16],
+    prefix: [u8; 8],
+    port: u16,
+    scope_id: u32,
+}
+
+impl Default for RouteGroup {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl RouteGroup {
+    pub const NONE: Self = Self { source: [0; 16], prefix: [0; 8], port: 0, scope_id: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +110,7 @@ pub enum RefereeDecision {
     Keep,
     Failover { epoch: u32, path_id: u32, reason: &'static str },
     StartTrial { epoch: u32, path_id: u32, reason: &'static str },
+    Reconnect { reason: &'static str },
     CommitTrial { epoch: u32, path_id: u32, reason: &'static str },
     RollbackTrial { epoch: u32, path_id: u32, reason: &'static str },
 }
@@ -169,6 +194,8 @@ struct TrialState {
     tier: PathTier,
     prev_active: u32,
     active_tier: PathTier,
+    route_group: RouteGroup,
+    prev_group: RouteGroup,
     active_snapshot: DeliveryStats,
     started_at: Instant,
     acked: bool,
@@ -208,6 +235,16 @@ struct PendingFailover {
     started_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Rollback {
+    request: PendingFailover,
+    waiting: bool,
+    attempts: u8,
+    preferred: u32,
+    // Deadline even when the candidate list becomes entirely empty.
+    deadline: Instant,
+}
+
 /// Deterministic virtual-clock path referee for a single desktop session.
 pub struct PathReferee {
     epoch: u32,
@@ -215,6 +252,12 @@ pub struct PathReferee {
     active_epoch: u32,
     active_window: ActiveWindow,
     pending_failover: Option<PendingFailover>,
+    rollback: Option<Rollback>,
+    reconnect_required: bool,
+    siblings_since: Option<Instant>,
+    last_active_sample: Option<Instant>,
+    last_sibling_probe: Option<Instant>,
+    group_cooldown: HashMap<(PathTier, RouteGroup), Instant>,
     // Nominating a live route is not proof that the peer accepts it. Keep this
     // separate from long quality-trial backoff: a sole route must retry soon.
     failed_nominations: HashMap<u32, (u8, Instant)>,
@@ -222,7 +265,6 @@ pub struct PathReferee {
     demand: ActiveDemand,
     backoffs: HashMap<u32, BackoffState>,
     last_candidate_ids: Vec<u32>,
-    has_seen_candidates: bool,
 }
 
 impl PathReferee {
@@ -233,12 +275,17 @@ impl PathReferee {
             active_epoch: 0,
             active_window: ActiveWindow::default(),
             pending_failover: None,
+            rollback: None,
+            reconnect_required: false,
+            siblings_since: None,
+            last_active_sample: None,
+            last_sibling_probe: None,
+            group_cooldown: HashMap::new(),
             failed_nominations: HashMap::new(),
             trial: None,
             demand: ActiveDemand { demanded_bps: 0, active: false },
             backoffs: HashMap::new(),
             last_candidate_ids: Vec::new(),
-            has_seen_candidates: false,
         }
     }
 
@@ -259,15 +306,25 @@ impl PathReferee {
     }
 
     pub fn on_nomination_ack(&mut self, now: Instant, epoch: u32, ok: bool) -> RefereeDecision {
+        if let Some(mut rb) = self.rollback {
+            if rb.waiting && rb.request.epoch == epoch {
+                if ok {
+                    self.adopt_acked(rb.request);
+                    self.rollback = None;
+                } else {
+                    self.defer_nomination(now, rb.request.path_id);
+                    rb.waiting = false;
+                    self.rollback = Some(rb);
+                }
+            }
+            return RefereeDecision::Keep;
+        }
         if let Some(pf) = self.pending_failover
             && pf.epoch == epoch
         {
             self.pending_failover = None;
             if ok {
-                self.active_path = pf.path_id;
-                self.active_epoch = pf.epoch;
-                self.active_window.clear();
-                self.failed_nominations.remove(&pf.path_id);
+                self.adopt_acked(pf);
             } else {
                 self.defer_nomination(now, pf.path_id);
             }
@@ -295,6 +352,10 @@ impl PathReferee {
             return RefereeDecision::Keep;
         }
         if snap.path_epoch == self.active_epoch {
+            if self.last_active_sample.is_some_and(|t| now.saturating_duration_since(t) > ACTIVE_WINDOW) {
+                self.siblings_since = None;
+            }
+            self.last_active_sample = Some(now);
             self.active_window.record(snap);
             return RefereeDecision::Keep;
         }
@@ -338,11 +399,17 @@ impl PathReferee {
             .collect();
         verified_ids.sort_unstable();
         self.failed_nominations.retain(|id, _| verified_ids.binary_search(id).is_ok());
-        if self.has_seen_candidates && verified_ids != self.last_candidate_ids {
-            self.backoffs.clear();
+        if verified_ids != self.last_candidate_ids {
+            // Address churn must not erase valid candidates' quality backoff.
+            self.backoffs.retain(|id, _| verified_ids.binary_search(id).is_ok());
         }
-        self.has_seen_candidates = true;
         self.last_candidate_ids = verified_ids;
+        self.group_cooldown.retain(|_, until| now < *until);
+        if !demand_active { self.siblings_since = None; }
+        if self.reconnect_required { return RefereeDecision::Keep; }
+        if let Some(rb) = self.rollback {
+            return self.drive_rollback(now, rb, candidates);
+        }
 
         if let Some(pf) = self.pending_failover {
             let target_live = candidates.iter().any(|c| c.id == pf.path_id && c.alive && c.verified);
@@ -401,7 +468,9 @@ impl PathReferee {
             return self.maybe_decide_trial(now);
         }
 
-        let active_tier = active_cand.expect("checked alive").tier;
+        let active_cand = active_cand.expect("checked alive");
+        let active_tier = active_cand.tier;
+        let active_route_group = active_cand.route_group;
         // Host pauses video while on PublicRelay (setting demand_active = false), and even with
         // active demand we should leave PublicRelay as soon as any verified non-PublicRelay path exists.
         if active_tier == PathTier::PublicRelay {
@@ -438,7 +507,14 @@ impl PathReferee {
         let active_undersupplied = active_snapshot.undersupplied(demanded);
         let active_satisfied = active_snapshot.satisfies(demanded);
 
+        if !active_undersupplied { self.siblings_since = None; }
         let (candidate, reason) = if active_undersupplied {
+            let since = *self.siblings_since.get_or_insert(now);
+            let can_try_sibling = now.saturating_duration_since(since) >= SIBLING_OBSERVATION
+                && self.last_active_sample.is_some_and(|t| t > since && now.saturating_duration_since(t) <= ACTIVE_WINDOW)
+                && self.last_sibling_probe.is_none_or(|t| now.saturating_duration_since(t) >= BASE_BACKOFF);
+            let sibling = |c: &PathCandidate| active_route_group != RouteGroup::NONE
+                && c.tier == active_tier && c.route_group == active_route_group;
             let c = candidates
                 .iter()
                 .filter(|c| {
@@ -446,9 +522,12 @@ impl PathReferee {
                         && c.alive
                         && c.verified
                         && c.tier != PathTier::PublicRelay
+                        && (!sibling(c) || can_try_sibling)
+                        && !self.group_cooldown.contains_key(&(c.tier, c.route_group))
                         && !self.in_backoff(c.id, now)
                 })
-                .min_by_key(|c| (c.tier, c.rtt, c.id));
+                .min_by_key(|c| (sibling(c), c.tier, c.rtt, c.id));
+            if c.is_some_and(sibling) { self.last_sibling_probe = Some(now); }
             (c, "active_undersupplied")
         } else if active_satisfied {
             let c = candidates
@@ -459,6 +538,7 @@ impl PathReferee {
                         && c.verified
                         && c.tier != PathTier::PublicRelay
                         && c.tier < active_tier
+                        && !self.group_cooldown.contains_key(&(c.tier, c.route_group))
                         && !self.in_backoff(c.id, now)
                 })
                 .min_by_key(|c| (c.tier, c.rtt, c.id));
@@ -475,6 +555,8 @@ impl PathReferee {
                 tier: target.tier,
                 prev_active: self.active_path,
                 active_tier,
+                route_group: target.route_group,
+                prev_group: active_route_group,
                 active_snapshot,
                 started_at: now,
                 acked: false,
@@ -536,9 +618,12 @@ impl PathReferee {
                 self.trial = None;
                 if !active_satisfied {
                     self.record_failure(now, trial.prev_active);
+                    self.pace_group(now, trial.active_tier, trial.prev_group);
                 }
                 self.active_path = trial.path_id;
                 self.active_epoch = trial.epoch;
+                self.siblings_since = None;
+                self.last_active_sample = Some(now);
                 self.active_window.clear();
                 self.active_window.record(DeliverySnapshot {
                     path_epoch: trial.epoch,
@@ -562,14 +647,78 @@ impl PathReferee {
     fn rollback_trial(&mut self, now: Instant, reason: &'static str) -> RefereeDecision {
         let trial = self.trial.take().expect("trial present");
         self.record_failure(now, trial.path_id);
-        let epoch = self.next_epoch();
-        self.active_path = trial.prev_active;
-        self.active_epoch = epoch;
-        RefereeDecision::RollbackTrial {
-            epoch,
-            path_id: trial.prev_active,
-            reason,
+        if matches!(reason, "trial_not_better" | "trial_no_media") {
+            self.pace_group(now, trial.tier, trial.route_group);
         }
+        // Keep the last *acknowledged* host state. Starting rollback is not a
+        // host ACK: an accepted trial remains the actual path until rollback ACK.
+        if trial.acked {
+            self.adopt_acked(PendingFailover { epoch: trial.epoch, path_id: trial.path_id, started_at: now });
+        }
+        let epoch = self.next_epoch();
+        self.rollback = Some(Rollback {
+            request: PendingFailover { epoch, path_id: trial.prev_active, started_at: now },
+            waiting: true, attempts: 1, preferred: trial.prev_active,
+            deadline: now + ACK_TIMEOUT * 6,
+        });
+        RefereeDecision::RollbackTrial { epoch, path_id: trial.prev_active, reason }
+    }
+
+    fn adopt_acked(&mut self, request: PendingFailover) {
+        self.active_path = request.path_id;
+        self.active_epoch = request.epoch;
+        self.active_window.clear();
+        self.siblings_since = None;
+        self.last_active_sample = None;
+        self.failed_nominations.remove(&request.path_id);
+    }
+
+    fn pace_group(&mut self, now: Instant, tier: PathTier, group: RouteGroup) {
+        // This is a throttle for load experiments, not a ban on nominations.
+        // Keep through address churn, but never after its short expiration.
+        if group != RouteGroup::NONE {
+            self.group_cooldown.insert((tier, group), now + BASE_BACKOFF);
+        }
+    }
+
+    fn drive_rollback(&mut self, now: Instant, mut rb: Rollback, paths: &[PathCandidate]) -> RefereeDecision {
+        let available = |id| paths.iter().any(|p| p.id == id && p.alive && p.verified);
+        if rb.waiting && available(rb.request.path_id)
+            && now.saturating_duration_since(rb.request.started_at) < ACK_TIMEOUT {
+            return RefereeDecision::Keep;
+        }
+        // One idempotent resend on an ambiguous timeout. The host handles this
+        // reliable ordered message serially, and set_path_epoch is a no-op for
+        // the same epoch. Never reuse that epoch with a different target.
+        if rb.waiting && rb.attempts == 1 && available(rb.request.path_id) && now < rb.deadline {
+            rb.attempts += 1;
+            rb.request.started_at = now;
+            self.rollback = Some(rb);
+            return RefereeDecision::RollbackTrial {
+                epoch: rb.request.epoch, path_id: rb.request.path_id, reason: "retry_path_rollback_ack",
+            };
+        }
+        if rb.waiting {
+            self.defer_nomination(now, rb.request.path_id);
+            rb.waiting = false;
+        }
+        if rb.attempts >= RECOVERY_ATTEMPTS || now >= rb.deadline {
+            self.rollback = None;
+            self.reconnect_required = true;
+            return RefereeDecision::Reconnect { reason: "unconfirmed_path_rollback" };
+        }
+        let target = paths.iter().filter(|p| p.alive && p.verified && !self.nomination_deferred(p.id, now))
+            .min_by_key(|p| (self.nomination_failures(p.id), p.id != rb.preferred, p.id != self.active_path, p.tier, p.rtt, p.id));
+        let Some(target) = target else {
+            self.rollback = Some(rb);
+            return RefereeDecision::Keep;
+        };
+        let epoch = self.next_epoch();
+        rb.request = PendingFailover { epoch, path_id: target.id, started_at: now };
+        rb.waiting = true;
+        rb.attempts += 1;
+        self.rollback = Some(rb);
+        RefereeDecision::RollbackTrial { epoch, path_id: target.id, reason: "confirm_path_after_rollback" }
     }
 
     fn record_failure(&mut self, now: Instant, path_id: u32) {
@@ -624,6 +773,28 @@ pub fn initial_path_id(conn: &iroh::endpoint::Connection) -> u32 {
         .map_or(0, |p| path_id_u32(p.id()))
 }
 
+fn route_group_for_source(addr: &iroh::TransportAddr, local: Option<std::net::IpAddr>) -> RouteGroup {
+    let Some(std::net::IpAddr::V6(src)) = local else { return RouteGroup::NONE; };
+    if src.is_unspecified() || src.is_multicast() || src.is_loopback() || src.to_ipv4_mapped().is_some() {
+        return RouteGroup::NONE;
+    }
+    let iroh::TransportAddr::Ip(std::net::SocketAddr::V6(sa)) = addr else {
+        return RouteGroup::NONE;
+    };
+    let ip = *sa.ip();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.to_ipv4_mapped().is_some() {
+        return RouteGroup::NONE;
+    }
+    if (src.is_unicast_link_local() || ip.is_unicast_link_local()) && sa.scope_id() == 0 {
+        return RouteGroup::NONE;
+    }
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&ip.octets()[..8]);
+    // Same host /64, same peer UDP port, same interface scope. Global aliases
+    // have scope 0 and group together; link-local aliases never cross NICs.
+    RouteGroup { source: src.octets(), prefix, port: sa.port(), scope_id: sa.scope_id() }
+}
+
 /// Snapshots open paths on `conn` into [`PathCandidate`] entries for [`PathReferee`].
 pub fn candidates_from_conn(
     conn: &iroh::endpoint::Connection,
@@ -668,6 +839,10 @@ pub fn candidates_from_conn_with_route(
                 alive: true,
                 verified: p.is_selected() || stats.cwnd > 0,
                 rtt: stats.rtt,
+                route_group: route_group_for_source(p.remote_addr(), match p.local_addr() {
+                    iroh::endpoint::LocalTransportAddr::Ip(ip) => *ip,
+                    _ => None,
+                }),
             }
         })
         .collect()
@@ -677,6 +852,17 @@ pub fn candidates_from_conn_with_route(
 mod tests {
     use super::*;
 
+    fn confirm_rollback(r: &mut PathReferee, now: Instant, bps: u64) {
+        let epoch = r.rollback.expect("rollback pending").request.epoch;
+        assert_eq!(r.on_nomination_ack(now, epoch, true), RefereeDecision::Keep);
+        assert_eq!(r.active_epoch(), epoch);
+        assert_eq!(r.on_delivery(now, snap(epoch, bps, 1000, true)), RefereeDecision::Keep);
+    }
+
+    fn route_group_for_addr(addr: &iroh::TransportAddr) -> RouteGroup {
+        route_group_for_source(addr, Some("2001:db8::123".parse().unwrap()))
+    }
+
     fn cand(id: u32, tier: PathTier, alive: bool, verified: bool, rtt_ms: u64) -> PathCandidate {
         PathCandidate {
             id,
@@ -684,6 +870,7 @@ mod tests {
             alive,
             verified,
             rtt: Duration::from_millis(rtt_ms),
+            route_group: RouteGroup::NONE,
         }
     }
 
@@ -831,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_records_exponential_backoff_and_resets_on_candidate_change() {
+    fn rollback_records_exponential_backoff_and_retains_unrelated_candidates() {
         let t0 = Instant::now();
         let mut r = PathReferee::new(1);
         let demand = ActiveDemand { demanded_bps: 2_000_000, active: true };
@@ -850,6 +1037,7 @@ mod tests {
             r.on_nomination_ack(t0, e1, false),
             RefereeDecision::RollbackTrial { path_id: 1, .. }
         ));
+        confirm_rollback(&mut r, t0, 800_000);
         assert_eq!(r.tick(t0 + Duration::from_secs(4), &cands, demand), RefereeDecision::Keep);
 
         let t1 = t0 + Duration::from_secs(5);
@@ -861,6 +1049,7 @@ mod tests {
             r.on_nomination_ack(t1, e2, false),
             RefereeDecision::RollbackTrial { path_id: 1, .. }
         ));
+        confirm_rollback(&mut r, t1, 800_000);
         assert_eq!(r.tick(t1 + Duration::from_secs(9), &cands, demand), RefereeDecision::Keep);
 
         let expanded = [
@@ -868,8 +1057,127 @@ mod tests {
             cand(2, PathTier::Direct, true, true, 20),
             cand(3, PathTier::OwnRelay, true, true, 40),
         ];
+        // Adding an unrelated candidate must not wipe path 2's backoff; the
+        // newly appeared path 3 is tried instead.
         assert!(matches!(
             r.tick(t1 + Duration::from_secs(9), &expanded, demand),
+            RefereeDecision::StartTrial { path_id: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn same_route_group_skipped_for_undersupply_but_allowed_for_dead_failover() {
+        let t0 = Instant::now();
+        let mut r = PathReferee::new(11);
+        let group = route_group_for_addr(&iroh::TransportAddr::Ip(
+            "[240e:3a8:4cbc:3210::b5f]:47820".parse().unwrap(),
+        ));
+        let p11 = PathCandidate { route_group: group, ..cand(11, PathTier::Direct, true, true, 40) };
+        let p12 = PathCandidate { route_group: group, ..cand(12, PathTier::Direct, true, true, 38) };
+        let demand = ActiveDemand { demanded_bps: 8_000_000, active: true };
+
+        r.update_demand(demand);
+        r.tick(t0, &[p11, p12], demand);
+        r.on_delivery(t0 + Duration::from_millis(500), snap(0, 1_000_000, 1000, true));
+        // A single undersupply sample is insufficient evidence to try a sibling.
+        assert_eq!(r.tick(t0 + Duration::from_secs(1), &[p11, p12], demand), RefereeDecision::Keep);
+
+        // A lower-RTT same-group sibling is skipped; an independent path is tried.
+        let p13 = PathCandidate {
+            route_group: route_group_for_addr(&iroh::TransportAddr::Ip(
+                "[2409:8924:505b:1891::1]:47820".parse().unwrap(),
+            )),
+            ..cand(13, PathTier::Direct, true, true, 65)
+        };
+        assert_eq!(
+            r.tick(t0 + Duration::from_millis(1200), &[p11, p12, p13], demand),
+            RefereeDecision::StartTrial {
+                epoch: 1,
+                path_id: 13,
+                reason: "active_undersupplied",
+            }
+        );
+
+        // If the active path really dies, a same-group sibling IS eligible for failover.
+        let p11_dead = PathCandidate { alive: false, ..p11 };
+        assert_eq!(
+            r.tick(t0 + Duration::from_secs(2), &[p11_dead, p12], demand),
+            RefereeDecision::Failover {
+                epoch: 2,
+                path_id: 12,
+                reason: "active_dead",
+            }
+        );
+    }
+
+    #[test]
+    fn route_group_is_exact_for_prefix_port_and_ipv6_scope() {
+        let ip = |s: &str| iroh::TransportAddr::Ip(s.parse().unwrap());
+        let a = route_group_for_addr(&ip("[240e:3a8:4cbc:3210::b5f]:47820"));
+        let same_64 = route_group_for_addr(&ip("[240e:3a8:4cbc:3210:802b:32c9:37f:553f]:47820"));
+        let diff_port = route_group_for_addr(&ip("[240e:3a8:4cbc:3210::b5f]:47821"));
+        let diff_prefix = route_group_for_addr(&ip("[2409:8924:505b:1891::1]:47820"));
+        let v4 = route_group_for_addr(&ip("114.220.99.22:47820"));
+        let mapped = route_group_for_addr(&ip("[::ffff:114.220.99.22]:47820"));
+        let loopback = route_group_for_addr(&ip("[::1]:47820"));
+        assert_ne!(a, RouteGroup::NONE);
+        assert_eq!(a, same_64);
+        assert_ne!(a, diff_port);
+        assert_ne!(a, diff_prefix);
+        assert_eq!(v4, RouteGroup::NONE);
+        assert_eq!(mapped, RouteGroup::NONE);
+        assert_eq!(loopback, RouteGroup::NONE);
+
+        // Different link-local scopes on the same /64 and port are independent NICs.
+        let scope1 = route_group_for_addr(&ip("[fe80::1%12]:47820"));
+        let scope2 = route_group_for_addr(&ip("[fe80::1%13]:47820"));
+        assert_ne!(scope1, RouteGroup::NONE);
+        assert_ne!(scope1, scope2);
+
+        // Distinct prefix/port/scope tuples are compared directly; no hash/XOR
+        // key can collide across independent WANs or ports.
+        let collision_a = route_group_for_addr(&ip("[2001:db8:1:2::1]:47820"));
+        let collision_b = route_group_for_addr(&ip("[2001:db8:1:2::2]:47820"));
+        assert_eq!(collision_a, collision_b);
+        assert_ne!(route_group_for_addr(&ip("[2001:db8:1:2::1]:47821")), collision_a);
+        assert_ne!(route_group_for_addr(&ip("[2001:db8:1:3::1]:47820")), collision_a);
+
+        // Adding/removing another candidate keeps backoff for still-valid IDs.
+        let t0 = Instant::now();
+        let demand = ActiveDemand { demanded_bps: 2_000_000, active: true };
+        let mut r = PathReferee::new(1);
+        let base = [
+            cand(1, PathTier::Direct, true, true, 20),
+            cand(2, PathTier::Direct, true, true, 10),
+        ];
+        r.update_demand(demand);
+        assert_eq!(r.on_delivery(t0, snap(0, 800_000, 1000, true)), RefereeDecision::Keep);
+        let e = match r.tick(t0, &base, demand) {
+            RefereeDecision::StartTrial { epoch, path_id: 2, .. } => epoch,
+            other => panic!("expected trial to path 2, got {other:?}"),
+        };
+        assert!(matches!(
+            r.on_nomination_ack(t0, e, false),
+            RefereeDecision::RollbackTrial { .. }
+        ));
+        confirm_rollback(&mut r, t0, 800_000);
+        let with_third = [
+            cand(1, PathTier::Direct, true, true, 20),
+            cand(2, PathTier::Direct, true, true, 10),
+            cand(3, PathTier::Direct, true, true, 30),
+        ];
+        // Adding an unrelated candidate must not clear path 2's backoff...
+        let e3 = match r.tick(t0 + Duration::from_secs(1), &with_third, demand) {
+            RefereeDecision::StartTrial { epoch, path_id: 3, .. } => epoch,
+            other => panic!("expected trial to path 3, got {other:?}"),
+        };
+        assert!(matches!(r.on_nomination_ack(t0 + Duration::from_secs(1), e3, false), RefereeDecision::RollbackTrial { .. }));
+        confirm_rollback(&mut r, t0 + Duration::from_secs(1), 800_000);
+        // ...and removing that unrelated candidate keeps path 2's still-valid backoff.
+        assert_eq!(r.tick(t0 + Duration::from_millis(1200), &base, demand), RefereeDecision::Keep);
+        // Once the backoff expires path 2 becomes eligible again.
+        assert!(matches!(
+            r.tick(t0 + Duration::from_secs(5), &base, demand),
             RefereeDecision::StartTrial { path_id: 2, .. }
         ));
     }
@@ -900,6 +1208,7 @@ mod tests {
             RefereeDecision::RollbackTrial { path_id: 1, .. }
         ));
 
+        confirm_rollback(&mut r, t0 + Duration::from_millis(1500), 2_000_000);
         let t1 = t0 + Duration::from_secs(7);
         let e2 = match r.tick(t1, &cands, demand) {
             RefereeDecision::StartTrial { epoch, path_id, .. } => {
@@ -1113,6 +1422,7 @@ mod tests {
             r.tick(t0 + Duration::from_millis(1500), &cands, trial_congested),
             RefereeDecision::RollbackTrial { path_id: 2, reason: "trial_not_better", .. }
         ));
+        confirm_rollback(&mut r, t0 + Duration::from_millis(1500), 10_000_000);
         // Next tick still sees stale trial demand briefly: must NOT clear path 0's backoff.
         assert_eq!(
             r.tick(t0 + Duration::from_millis(1750), &cands, trial_congested),
@@ -1165,6 +1475,273 @@ mod tests {
             assert_eq!(r.tick(at - Duration::from_millis(1), &c, idle), RefereeDecision::Keep);
             assert_eq!(r.active_path(), 0);
         }
+    }
+
+    fn acknowledged_trial_rolling_back(t: Instant) -> (PathReferee, [PathCandidate; 2], ActiveDemand) {
+        let paths = [
+            cand(1, PathTier::Direct, true, true, 18),
+            cand(2, PathTier::Direct, true, true, 22),
+        ];
+        let demand = ActiveDemand {
+            demanded_bps: 2_000_000,
+            active: true,
+        };
+        let mut r = PathReferee::new(1);
+        r.update_demand(demand);
+        r.on_delivery(t, snap(0, 800_000, 1000, true));
+        assert!(matches!(
+            r.tick(t, &paths, demand),
+            RefereeDecision::StartTrial {
+                epoch: 1,
+                path_id: 2,
+                ..
+            }
+        ));
+        r.on_nomination_ack(t, 1, true);
+        r.on_delivery(t, snap(1, 400_000, 1000, true));
+        assert!(matches!(
+            r.tick(t + TRIAL_EVAL_DURATION, &paths, demand),
+            RefereeDecision::RollbackTrial {
+                epoch: 2,
+                path_id: 1,
+                ..
+            }
+        ));
+        assert_eq!((r.active_path(), r.active_epoch()), (2, 1));
+        (r, paths, demand)
+    }
+
+    #[test]
+    fn rollback_ack_loss_retries_exact_epoch_and_rejects_unidentified_media_evidence() {
+        let now = Instant::now();
+        let (mut r, paths, d) = acknowledged_trial_rolling_back(now);
+        let t = now + TRIAL_EVAL_DURATION;
+        // The media report has no peer path id. Even real bytes on this epoch
+        // cannot substitute for the nomination acknowledgement.
+        r.on_delivery(t, snap(2, 2_000_000, 1000, true));
+        assert_eq!((r.active_path(), r.active_epoch()), (2, 1));
+        assert!(matches!(
+            r.tick(t + ACK_TIMEOUT, &paths, d),
+            RefereeDecision::RollbackTrial {
+                epoch: 2,
+                path_id: 1,
+                reason: "retry_path_rollback_ack"
+            }
+        ));
+        r.on_nomination_ack(t + ACK_TIMEOUT, 2, true);
+        assert_eq!((r.active_path(), r.active_epoch()), (1, 2));
+        r.on_nomination_ack(t + ACK_TIMEOUT, 1, true);
+        assert_eq!((r.active_path(), r.active_epoch()), (1, 2));
+    }
+
+    #[test]
+    fn rollback_rejection_and_disappearing_target_reconfirm_an_actual_reachable_path() {
+        for disappeared in [false, true] {
+            let now = Instant::now();
+            let (mut r, mut paths, d) = acknowledged_trial_rolling_back(now);
+            let t = now + TRIAL_EVAL_DURATION;
+            if disappeared {
+                paths[0].alive = false;
+            } else {
+                r.on_nomination_ack(t, 2, false);
+            }
+            assert!(matches!(
+                r.tick(t, &paths, d),
+                RefereeDecision::RollbackTrial {
+                    epoch: 3,
+                    path_id: 2,
+                    ..
+                }
+            ));
+            r.on_nomination_ack(t, 2, true); // superseded, even if host actually received it
+            assert_eq!((r.active_path(), r.active_epoch()), (2, 1));
+            r.on_nomination_ack(t, 3, true);
+            assert_eq!((r.active_path(), r.active_epoch()), (2, 3));
+            assert!(r.rollback.is_none());
+        }
+    }
+
+    #[test]
+    fn rollback_exhaustion_requests_only_one_existing_reconnect_and_fresh_state_is_clean() {
+        let now = Instant::now();
+        let (mut r, paths, d) = acknowledged_trial_rolling_back(now);
+        let t = now + TRIAL_EVAL_DURATION;
+        assert!(matches!(
+            r.tick(t + ACK_TIMEOUT, &paths, d),
+            RefereeDecision::RollbackTrial { epoch: 2, .. }
+        ));
+        assert!(matches!(
+            r.tick(t + ACK_TIMEOUT * 2, &paths, d),
+            RefereeDecision::RollbackTrial {
+                epoch: 3,
+                path_id: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            r.tick(t + ACK_TIMEOUT * 3, &paths, d),
+            RefereeDecision::Reconnect { .. }
+        ));
+        assert_eq!(
+            r.tick(t + ACK_TIMEOUT * 6, &paths, d),
+            RefereeDecision::Keep
+        );
+        let mut fresh = PathReferee::new(8);
+        fresh.on_nomination_ack(t, 3, true);
+        assert_eq!((fresh.active_epoch(), fresh.active_path()), (0, 8));
+        let (mut empty, _, d) = acknowledged_trial_rolling_back(now);
+        assert_eq!(empty.tick(t, &[], d), RefereeDecision::Keep);
+        assert!(matches!(
+            empty.tick(t + ACK_TIMEOUT * 6, &[], d),
+            RefereeDecision::Reconnect { .. }
+        ));
+    }
+
+    #[test]
+    fn same_prefix_distinct_sources_unknown_scope_and_tier_do_not_suppress_trials() {
+        let sa = |s: &str| iroh::TransportAddr::Ip(s.parse().unwrap());
+        let a = sa("[2001:db8:1::a]:5000");
+        let b = sa("[2001:db8:1::b]:5000");
+        let src = |n: &str| Some(n.parse::<std::net::IpAddr>().unwrap());
+        let g1 = route_group_for_source(&a, src("2001:db8:2::1"));
+        assert_ne!(g1, RouteGroup::NONE);
+        assert_eq!(route_group_for_source(&a, None), RouteGroup::NONE);
+        assert_eq!(route_group_for_source(&a, src("::")), RouteGroup::NONE);
+        assert_eq!(
+            route_group_for_source(&sa("[fe80::1]:5000"), src("fe80::2")),
+            RouteGroup::NONE
+        );
+        let g2 = route_group_for_source(&b, src("2001:db8:3::1"));
+        assert_ne!(g1, g2);
+        for (group, tier) in [
+            (g2, PathTier::Direct),
+            (RouteGroup::NONE, PathTier::Direct),
+            (g1, PathTier::PhysicalOnLink),
+        ] {
+            let p = [
+                PathCandidate {
+                    route_group: g1,
+                    ..cand(1, PathTier::Direct, true, true, 20)
+                },
+                PathCandidate {
+                    route_group: group,
+                    ..cand(2, tier, true, true, 20)
+                },
+            ];
+            let now = Instant::now();
+            let demand = ActiveDemand {
+                active: true,
+                demanded_bps: 2_000_000,
+            };
+            let mut r = PathReferee::new(1);
+            r.update_demand(demand);
+            r.on_delivery(now, snap(0, 500_000, 1000, true));
+            assert!(matches!(
+                r.tick(now, &p, demand),
+                RefereeDecision::StartTrial { path_id: 2, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn sustained_undersupply_can_test_sibling_and_alias_churn_cannot_restart_probes() {
+        let now = Instant::now();
+        let g = route_group_for_addr(&iroh::TransportAddr::Ip(
+            "[2001:db8::1]:5000".parse().unwrap(),
+        ));
+        let primary = PathCandidate {
+            route_group: g,
+            ..cand(1, PathTier::Direct, true, true, 20)
+        };
+        let alias = PathCandidate { id: 2, ..primary };
+        let rotated = PathCandidate { id: 3, ..primary };
+        let paths = [primary, alias];
+        let d = ActiveDemand {
+            active: true,
+            demanded_bps: 2_000_000,
+        };
+        let mut r = PathReferee::new(1);
+        r.update_demand(d);
+        r.on_delivery(now, snap(0, 500_000, 1000, true));
+        assert_eq!(r.tick(now, &paths, d), RefereeDecision::Keep);
+        let t = now + SIBLING_OBSERVATION;
+        assert_eq!(r.tick(t, &paths, d), RefereeDecision::Keep); // no fresh undersupply sample
+        r.on_delivery(t, snap(0, 500_000, 1000, true));
+        assert!(matches!(
+            r.tick(t, &paths, d),
+            RefereeDecision::StartTrial {
+                epoch: 1,
+                path_id: 2,
+                ..
+            }
+        ));
+        r.on_nomination_ack(t, 1, true);
+        r.on_delivery(t, snap(1, 200_000, 1000, true));
+        let failed = t + TRIAL_EVAL_DURATION;
+        assert!(matches!(
+            r.tick(failed, &paths, d),
+            RefereeDecision::RollbackTrial { epoch: 2, .. }
+        ));
+        confirm_rollback(&mut r, failed, 500_000);
+        let new_paths = [primary, rotated];
+        r.tick(failed, &new_paths, d);
+        for sec in [1, 2, 3, 4] {
+            let at = failed + Duration::from_secs(sec);
+            r.on_delivery(at, snap(2, 500_000, 1000, true));
+            assert_eq!(r.tick(at, &new_paths, d), RefereeDecision::Keep);
+        }
+        let at = failed + BASE_BACKOFF;
+        r.on_delivery(at, snap(2, 500_000, 1000, true));
+        assert!(matches!(
+            r.tick(at, &new_paths, d),
+            RefereeDecision::StartTrial { path_id: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn dissatisfied_lower_cost_group_cools_through_id_churn_but_not_dead_failover() {
+        let t = Instant::now();
+        let d = ActiveDemand {
+            active: true,
+            demanded_bps: 2_000_000,
+        };
+        let g = route_group_for_addr(&iroh::TransportAddr::Ip(
+            "[2001:db8:abc::33]:5000".parse().unwrap(),
+        ));
+        let owner = cand(1, PathTier::OwnRelay, true, true, 35);
+        let route = PathCandidate {
+            route_group: g,
+            ..cand(2, PathTier::Direct, true, true, 20)
+        };
+        let mut r = PathReferee::new(1);
+        r.update_demand(d);
+        r.on_delivery(t, snap(0, 2_300_000, 1000, true));
+        assert!(matches!(
+            r.tick(t, &[owner, route], d),
+            RefereeDecision::StartTrial {
+                epoch: 1,
+                path_id: 2,
+                ..
+            }
+        ));
+        r.on_nomination_ack(t, 1, true);
+        r.on_delivery(t, snap(1, 100_000, 1000, true));
+        let failed = t + TRIAL_EVAL_DURATION;
+        assert!(matches!(
+            r.tick(failed, &[owner, route], d),
+            RefereeDecision::RollbackTrial { epoch: 2, .. }
+        ));
+        confirm_rollback(&mut r, failed, 2_300_000);
+        let rotated = PathCandidate { id: 3, ..route };
+        assert_eq!(r.tick(failed, &[owner, rotated], d), RefereeDecision::Keep);
+        let dead = PathCandidate {
+            alive: false,
+            ..owner
+        };
+        assert!(matches!(
+            r.tick(failed, &[dead, rotated], d),
+            RefereeDecision::Failover { path_id: 3, .. }
+        ));
     }
 
     #[test]

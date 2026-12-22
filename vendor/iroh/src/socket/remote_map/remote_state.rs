@@ -768,23 +768,21 @@ impl RemoteStateActor {
         let Some(conn) = conn_state.handle.upgrade() else {
             return false;
         };
-        conn_state.nominated = Some((active_path_id, keep_backup_path_id));
-        for (&path_id, _) in &conn_state.paths {
-            if conn_state.closing_paths.contains(&path_id) {
-                continue;
+        // The actor cache may outlive the QUIC path. Promote the actual target
+        // before altering the old route or acknowledging this nomination.
+        let promoted = conn.path(active_path_id).map(|p| p.set_status(PathStatus::Available));
+        commit_activated_nomination(promoted, || {
+            conn_state.nominated = Some((active_path_id, keep_backup_path_id));
+            for &path_id in conn_state.paths.keys() {
+                if path_id != active_path_id && !conn_state.closing_paths.contains(&path_id)
+                    && let Some(path) = conn.path(path_id)
+                {
+                    // A sibling can concurrently disappear; the target succeeded.
+                    let _ = path.set_status(PathStatus::Backup);
+                }
             }
-            let Some(path) = conn.path(path_id) else {
-                continue;
-            };
-            let status = if path_id == active_path_id {
-                PathStatus::Available
-            } else {
-                PathStatus::Backup
-            };
-            let _ = path.set_status(status);
-        }
-        conn_state.path_state.record_selected(&active_4tuple);
-        true
+            conn_state.path_state.record_selected(&active_4tuple);
+        })
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -2358,9 +2356,32 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     }
 }
 
+// Ok(previous_status), including already Available, is an idempotent
+// success. A missing/closed/error target must leave the previous route alone.
+fn commit_activated_nomination<T, E>(promoted: Option<Result<T, E>>, commit: impl FnOnce()) -> bool {
+    if !matches!(promoted, Some(Ok(_))) {
+        return false;
+    }
+    commit();
+    true
+}
+
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_target_must_promote_before_previous_route_is_demoted() {
+        let mut changes = 0;
+        for (promoted, accepted) in [
+            (None, false), (Some(Err(())), false),
+            (Some(Ok(PathStatus::Backup)), true), (Some(Ok(PathStatus::Available)), true),
+        ] {
+            let before = changes;
+            assert_eq!(commit_activated_nomination(promoted, || changes += 1), accepted);
+            assert_eq!(changes, before + i32::from(accepted));
+        }
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
