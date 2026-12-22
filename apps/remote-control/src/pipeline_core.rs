@@ -27,7 +27,62 @@ pub struct PipeConfig {
     pub viewer444: bool,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct DisplayAbsence {
+    since: Option<Instant>,
+    confirmed: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl DisplayAbsence {
+    // Only a fresh NoDisplay probe can confirm absence. A stalled probe cannot.
+    pub(crate) fn observe(&mut self, absent: bool, now: Instant) -> bool {
+        let old = self.confirmed;
+        if absent {
+            let start = *self.since.get_or_insert(now);
+            if now.duration_since(start) >= Duration::from_secs(2) {
+                self.confirmed = Some(start);
+            }
+        } else {
+            *self = Self::default();
+        }
+        old != self.confirmed
+    }
+
+    pub(crate) fn ticket(&self) -> Option<Instant> {
+        self.confirmed
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn absence_requires_continuous_probes_and_expires_old_tickets() {
+    let mut state = DisplayAbsence::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for ms in [0, 100, 500, 1500, 1999] {
+        assert!(!state.observe(true, at(ms)));
+        assert_eq!(state.ticket(), None);
+    }
+    state.observe(false, at(2000));
+    assert!(!state.observe(true, at(2100)));
+    assert!(!state.observe(true, at(3600)));
+    assert!(state.observe(true, at(4100)));
+    let old = state.ticket().unwrap();
+    assert!(!state.observe(true, at(4600)));
+    assert!(state.observe(false, at(4700)));
+    assert_eq!(state.ticket(), None);
+    state.observe(true, at(4800));
+    assert!(state.observe(true, at(6800)));
+    assert_ne!(state.ticket(), Some(old));
+}
+
 pub struct PipeShared {
+    #[cfg(windows)]
+    pub(crate) absence: Mutex<DisplayAbsence>,
+    #[cfg(windows)]
+    pub(crate) hint_changed: tokio::sync::Notify,
     #[cfg(windows)]
     pub(crate) read_only: bool,
     pub output: Arc<crate::video_tx::OutputFence>,
@@ -92,6 +147,10 @@ impl Default for PipeShared {
             display: Mutex::default(),
             monitors: crate::monitors::Selection::default(),
             no_display: AtomicBool::new(false),
+            #[cfg(windows)]
+            absence: Mutex::default(),
+            #[cfg(windows)]
+            hint_changed: tokio::sync::Notify::new(),
             quality: Mutex::new(Quality::default()),
             quality_changed: AtomicBool::new(false),
             codec: Mutex::default(),

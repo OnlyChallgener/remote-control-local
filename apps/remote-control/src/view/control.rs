@@ -134,6 +134,10 @@ pub(super) fn spawn_ctrl_read(
     let ack = lock_keys.clone();
     let mouse_stream = window::game_mouse::begin_hint_stream();
     let reader = sh.paused.begin_reader();
+    sh.paused.publish_if_current(reader, || {
+        sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
+        window::set_no_display(false);
+    });
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx)));
@@ -209,8 +213,10 @@ pub(super) fn spawn_ctrl_read(
                 }
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
-                    sh.hint.store(what, Ordering::SeqCst);
-                    window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
+                    sh.paused.publish_if_current(reader, || {
+                        sh.hint.store(what, Ordering::SeqCst);
+                        window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
+                    });
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -391,14 +397,16 @@ pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
 }
 
 /// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events
-/// while keeping non-input control messages in order.
+/// and connection-specific recovery messages. New video requests have their own queue.
 pub(super) fn drain_stale_inputs_for_reconnect(
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
     kept: &mut Vec<StampedMsg>,
 ) {
     kept.clear();
     while let Ok(item) = ctrl_rx.try_recv() {
-        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+        if item.tick_ms.is_none() && !is_input_msg(&item.msg)
+            && !matches!(item.msg, Msg::NeedKey { .. } | Msg::KeyReady { .. })
+        {
             kept.push(item);
         }
     }
@@ -585,6 +593,7 @@ mod tests {
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
         ctrl.send(Msg::NeedKey { epoch: 1 }).unwrap();
+        ctrl.send(Msg::KeyReady { epoch: 1, frame: 0 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 
@@ -594,7 +603,7 @@ mod tests {
             assert_eq!(s.tick_ms, None);
             s.msg
         }).collect();
-        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::NeedKey { epoch: 1 }, Msg::ReleaseAll]);
+        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::ReleaseAll]);
 
         // Verify stamping directly on a fresh send.
         ctrl.send(Msg::Key { scan: 0x20, down: false }).unwrap();

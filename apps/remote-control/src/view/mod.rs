@@ -260,6 +260,11 @@ impl PauseStatus {
         emit("connecting");
     }
 
+    fn publish_if_current(&self, reader: u64, publish: impl FnOnce()) {
+        let current = self.reader.lock().unwrap();
+        if *current == reader { publish(); }
+    }
+
     fn set(&self, reader: u64, on: bool, emit: impl FnOnce(&'static str)) {
         let current = self.reader.lock().unwrap();
         if *current != reader { return; }

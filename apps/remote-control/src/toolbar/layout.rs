@@ -548,14 +548,14 @@ impl MeasureDc {
     }
 }
 
-fn menu_cache_key(dpi_px: i32, look_full: bool, audio_menu: bool, host_mac: bool) -> u64 {
+fn menu_cache_key(dpi_px: i32, look_full: bool, audio_menu: bool) -> u64 {
     let mut h = DefaultHasher::new();
     (if audio_menu { 2u8 } else { 1u8 }, dpi_px, look_full, theme::light(), is_en()).hash(&mut h);
     if audio_menu {
         let c = audio::config::choice();
         (c.enabled, c.channels, c.lossless, audio::config::host_muted(), audio::config::active_rate_hz()).hash(&mut h);
     } else {
-        (quality::line_offered(), host_mac).hash(&mut h);
+        quality::line_offered().hash(&mut h);
         match quality::streaming() {
             Some(((w, h_px), s)) => (1u8, w, h_px, s.fps, s.max_kbps, s.yuv444, s.can444).hash(&mut h),
             None => 0u8.hash(&mut h),
@@ -684,7 +684,7 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
 }
 
 fn cached_menu(st: &mut State, px: &dyn Fn(i32) -> i32, look: &Look, audio_menu: bool) -> Rc<Menu> {
-    let key = menu_cache_key(px(96), look.full, audio_menu, look.host_mac);
+    let key = menu_cache_key(px(96), look.full, audio_menu);
     let dc = MeasureDc::ensure(st, px, IN_BAR.font);
     if let Some(cache) = &dc.popup_cache
         && cache.key == key
@@ -695,7 +695,7 @@ fn cached_menu(st: &mut State, px: &dyn Fn(i32) -> i32, look: &Look, audio_menu:
     let menu = Rc::new(if audio_menu {
         audio_menu_layout_with_dc(&dc.canvas, dc.regular, px)
     } else {
-        menu_layout_with_dc(&dc.canvas, dc.regular, px, !look.host_mac)
+        menu_layout_with_dc(&dc.canvas, dc.regular, px)
     });
     dc.popup_cache = Some(PopupCache { key, layout: CachedPopup::Menu(Rc::clone(&menu)) });
     menu

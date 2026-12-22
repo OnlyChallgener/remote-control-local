@@ -383,6 +383,8 @@ impl VideoTx {
     /// Viewer decoded the recovery keyframe; dependent P-frames may resume.
     pub fn on_key_ready(&self, epoch: u32, frame: u32) {
         let mut s = self.st.lock().unwrap();
+        #[cfg(windows)]
+        if !matches_recovery(s.recovery_epoch, s.recovery_sent, epoch, frame) { return; }
         s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
         if s.recovery_sent.is_some_and(|(e, f)| e == epoch && f == frame) || s.recovery_acked_epoch >= s.recovery_epoch {
             s.recovery_sent = None;
@@ -557,7 +559,7 @@ impl VideoTx {
                 }
             }).abort_handle();
             let mut s = self.st.lock().unwrap();
-            if s.recovery_epoch == epoch {
+            if s.recovery_sent == Some((epoch, f)) {
                 if let Some(old) = s.recovery_abort.replace(handle) {
                     old.abort();
                 }
@@ -822,6 +824,23 @@ impl VideoTx {
             self.audio_red_level.store(red_lv, Ordering::Relaxed);
         }
     }
+}
+
+#[cfg(windows)]
+fn matches_recovery(current: u32, sent: Option<(u32, u32)>, epoch: u32, frame: u32) -> bool {
+    current == epoch && sent == Some((epoch, frame))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn recovery_requires_exact_pending_key() {
+    let sent = Some((2, 100));
+    assert!(matches_recovery(2, sent, 2, 100));
+    for (epoch, frame) in [(1, 100), (3, 100), (2, 50)] {
+        assert!(!matches_recovery(2, sent, epoch, frame));
+    }
+    assert!(!matches_recovery(2, None, 2, 100));
+    assert!(!matches_recovery(3, sent, 2, 100));
 }
 
 /// noq-proto reserves space for one Datagram even when no payload is queued.

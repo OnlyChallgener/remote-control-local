@@ -17,63 +17,26 @@ use crate::{
 };
 
 #[test]
-fn local_view_modes_are_separate_from_resolution_and_disabled_before_the_first_frame() {
-    use crate::view_scale::ViewMode;
+fn display_menu_keeps_stream_resolution_first_at_supported_dpi() {
+    use crate::quality::{self, Res};
 
     for dpi in [96, 144, 192] {
         let px = |v| (v * dpi + 48) / 96;
-        let mut canvas = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
-        let f = canvas.font(px(13), false);
-        let menu = menu_layout_with_dc(&canvas, f, &px, true);
-        let old = menu_layout_with_dc(&canvas, f, &px, false);
-        let modes: Vec<_> = menu
-            .chips
-            .iter()
-            .filter_map(|(chip, text, r)| match chip {
-                Chip::View(mode) => Some((*mode, text, *r)),
-                _ => None,
-            })
-            .collect();
-        let first_res = menu.chips.iter().find(|(chip, _, _)| matches!(chip, Chip::Res(_))).unwrap();
-        assert_eq!(
-            modes.iter().map(|(mode, _, _)| *mode).collect::<Vec<_>>(),
-            [ViewMode::Fit, ViewMode::Native],
-        );
-        assert!(modes.iter().all(|(_, _, r)| r.top == modes[0].2.top && r.bottom <= first_res.2.top));
-        assert!(modes.windows(2).all(|pair| pair[1].2.left - pair[0].2.right == px(6)));
-        assert!(modes.last().unwrap().2.right <= menu.size.0 - px(16));
-        for (_, text, r) in &modes {
-            let text_w = canvas.text_width(text, f);
-            assert!(text_w > 0);
-            assert_eq!(r.right - r.left, text_w + px(22));
-            assert_eq!(r.bottom - r.top, first_res.2.bottom - first_res.2.top);
+        let menu = menu_layout(&px);
+        let (first, _, first_rect) = &menu.chips[0];
+        assert_eq!(*first, Chip::Res(Res::Auto));
+        let first_row: Vec<_> = menu.chips.iter().take_while(|(_, _, r)| r.top == first_rect.top)
+            .map(|(chip, _, _)| *chip).collect();
+        assert_eq!(first_row, quality::RESOLUTIONS.map(Chip::Res));
+        let row_tops = |is_match: fn(Chip) -> bool| {
+            menu.chips.iter().find(|(chip, _, _)| is_match(*chip)).unwrap().2.top
+        };
+        assert_eq!(row_tops(|c| matches!(c, Chip::Fps(_))), first_rect.top + px(MENU_ROW));
+        assert_eq!(row_tops(|c| matches!(c, Chip::Mbps(_))), first_rect.top + 2 * px(MENU_ROW));
+        for (_, _, r) in &menu.chips {
+            assert!(r.left >= 0 && r.right <= menu.size.0 && r.bottom <= menu.size.1);
         }
-        assert_eq!(menu.chips.len(), old.chips.len() + modes.len());
-        for ((chip, text, r), (old_chip, old_text, old_r)) in menu.chips.iter().skip(modes.len()).zip(&old.chips) {
-            assert_eq!((chip, text), (old_chip, old_text));
-            assert_eq!(r.top - old_r.top, px(MENU_ROW));
-            assert_eq!(r.right - r.left, old_r.right - old_r.left);
-            assert_eq!(r.bottom - r.top, old_r.bottom - old_r.top);
-        }
-        eprintln!(
-            "{} DPI, {:?}: popup {}×{}, scaling chip widths {:?}, gap {} px",
-            dpi,
-            crate::i18n::lang(),
-            menu.size.0,
-            menu.size.1,
-            modes.iter().map(|(_, _, r)| r.right - r.left).collect::<Vec<_>>(),
-            px(6),
-        );
     }
-    let menu = menu_layout(&|v| v);
-
-    let st = test_state();
-    let mut canvas = Canvas::offscreen(menu.size.0, menu.size.1, rgb(PAL_DARK.pop_bg));
-    let font = canvas.font(13, false);
-    let (hits, _) = paint_menu(&canvas, &menu, POINT::default(), &|v| v, font, &st, &PAL_DARK);
-    assert!(hits.iter().any(|(chip, _)| *chip == Chip::View(ViewMode::Fit)));
-    assert!(!hits.iter().any(|(chip, _)| matches!(chip, Chip::View(ViewMode::Native))));
-    assert!(hits.iter().any(|(chip, _)| matches!(chip, Chip::Res(_))));
 }
 
 fn test_state() -> State {
