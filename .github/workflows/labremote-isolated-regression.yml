@@ -1,7 +1,7 @@
-name: LabRemote v0.1.0 closure regression
+name: LabRemote v0.1.0 reconnect regression
 "on":
   push:
-    branches: [codex/labremote-v010-closure-20261222]
+    branches: [codex/labremote-v010-reconnect-20261222]
 permissions:
   contents: read
 jobs:

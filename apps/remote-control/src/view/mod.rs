@@ -395,6 +395,10 @@ struct Shared {
     last_heard: Mutex<Instant>,
     /// Closed here because the host went silent, see `HOST_SILENT`.
     silent: AtomicBool,
+    /// Per-connection flag set by the active path referee when rollback is
+    /// exhausted. Replaced on every accepted connection so a retired referee
+    /// cannot mark its replacement.
+    rollback_exhausted: Mutex<Arc<AtomicBool>>,
     /// `shot` from `--script`: where to save the next shown picture.
     shot: Mutex<Option<PathBuf>>,
     /// The host asks its user first (`Msg::Waiting`).
@@ -416,6 +420,14 @@ struct Shared {
 impl Shared {
     fn leaving_voluntarily(&self, state: &WindowState) -> bool {
         state.closed.load(Ordering::Acquire) && (!self.quit.load(Ordering::Acquire) || self.user_exit.load(Ordering::Acquire))
+    }
+
+    fn set_rollback_flag(&self, flag: Arc<AtomicBool>) {
+        *self.rollback_exhausted.lock().unwrap() = flag;
+    }
+
+    fn rollback_exhausted(&self) -> bool {
+        self.rollback_exhausted.lock().unwrap().load(Ordering::Acquire)
     }
 
     pub(super) fn on_first_frame(&self, idr: Option<Instant>) {

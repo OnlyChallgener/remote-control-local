@@ -92,6 +92,17 @@ pub(super) fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoi
     }
 }
 
+/// A local close is only a redial when the watchdog saw host silence or the
+/// current connection's own path referee exhausted rollback. Peer closes,
+/// handoff and ordinary local closes keep their previous classification.
+pub(super) fn rejoin_for_close(reason: &ConnectionError, silent: bool, rollback_exhausted: bool) -> Option<Rejoin> {
+    if rollback_exhausted && matches!(reason, ConnectionError::LocallyClosed) {
+        Some(Rejoin::Lost)
+    } else {
+        rejoin_for(reason, silent)
+    }
+}
+
 /// Subclassify only a terminal capture failure, for its local presentation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivateCaptureFailure { Unavailable, Interrupted }
@@ -333,6 +344,7 @@ pub(super) fn run_connected(
         last_picture: Mutex::default(),
         last_heard: Mutex::new(Instant::now()),
         silent: AtomicBool::new(false),
+        rollback_exhausted: Mutex::new(Arc::new(AtomicBool::new(false))),
         shot: Mutex::default(),
         waiting: AtomicBool::new(false),
         paused: PauseStatus::default(),
@@ -475,6 +487,7 @@ pub(super) fn run_connected(
                 Ok((w, h, enc)) => {
                     if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
+                    sh.set_rollback_flag(referee_in.rollback_flag());
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire), conn_ctrl_rx)));
                     dpi.lock().unwrap().connected(&sh.ctrl);
@@ -699,9 +712,10 @@ pub(super) fn run_connected(
                         window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
+                        let rollback_exhausted = sh.rollback_exhausted();
                         let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
                             Some(Rejoin::Privacy)
-                        } else { rejoin_for(&reason, silent) };
+                        } else { rejoin_for_close(&reason, silent, rollback_exhausted) };
                         let Some(why_rejoin) = why else {
                             if window::detached()
                                 && (terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
@@ -977,6 +991,7 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
+                        sh.set_rollback_flag(referee_in.rollback_flag());
                         reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video, conn_ctrl_rx, referee_in));
                         break;
                     }
@@ -1359,6 +1374,19 @@ mod tests {
             assert_eq!(terminal_close_code(&app_close(code)), Some(code));
         }
         assert_eq!(terminal_close_code(&app_close(net::CLOSE_HANDOFF)), None);
+    }
+
+    #[test]
+    fn rollback_exhaustion_rejoins_only_for_this_connections_local_close() {
+        assert_eq!(rejoin_for_close(&ConnectionError::LocallyClosed, false, true), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for_close(&ConnectionError::LocallyClosed, false, false), None);
+        assert_eq!(rejoin_for_close(&ConnectionError::LocallyClosed, true, false), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for_close(&ConnectionError::TimedOut, false, true), Some(Rejoin::Lost));
+        // A peer's own reason still wins over a concurrent local rollback flag,
+        // and service handoff remains a handoff.
+        assert_eq!(rejoin_for_close(&app_close(net::CLOSE_TAKEN_OVER), false, true), None);
+        assert_eq!(rejoin_for_close(&app_close(net::CLOSE_DENIED), false, true), None);
+        assert_eq!(rejoin_for_close(&app_close(net::CLOSE_HANDOFF), false, true), Some(Rejoin::Handoff));
     }
 
     #[test]

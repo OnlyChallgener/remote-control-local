@@ -1,5 +1,5 @@
 use super::*;
-use super::session::{privacy_rebind, rejoin_for};
+use super::session::{privacy_rebind, rejoin_for_close};
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
 const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
@@ -341,7 +341,8 @@ pub(super) async fn stats_loop(
             session_epoch += 1;
         }
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
-            Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() => true,
+            Some(reason) if privacy_rebind(&reason)
+                || rejoin_for_close(&reason, sh.silent.load(Ordering::SeqCst), sh.rollback_exhausted()).is_some() => true,
             Some(_) => return Ok(()),
             None => false,
         };
@@ -567,6 +568,10 @@ pub(super) struct RefereeInbox {
     // Bind both sides of the async nomination to the same writer/video reader.
     ctrl: mpsc::UnboundedSender<Msg>,
     media: mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>,
+    /// Set only when this connection's path referee exhausts rollback. The
+    /// session loop reads the active connection's own flag, so a late old
+    /// referee cannot request a reconnect for its replacement.
+    rollback_exhausted: Arc<AtomicBool>,
 }
 
 impl RefereeInbox {
@@ -579,7 +584,19 @@ impl RefereeInbox {
         let (delivery_tx, delivery) = mpsc::unbounded_channel();
         let health = Arc::new(Mutex::new(RefereeHealth { last_heard: Instant::now(), demand_bps: 0 }));
         let control = RefereeControl { ack: ack_tx, max_bps: 0, health: health.clone() };
-        (control, delivery_tx, Self { conn_id, health, ack, delivery, ctrl, media })
+        (control, delivery_tx, Self {
+            conn_id,
+            health,
+            ack,
+            delivery,
+            ctrl,
+            media,
+            rollback_exhausted: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(super) fn rollback_flag(&self) -> Arc<AtomicBool> {
+        self.rollback_exhausted.clone()
     }
 
     fn active(&self, active_id: usize, reconnecting: bool) -> bool {
@@ -614,7 +631,13 @@ async fn apply_referee_decision(
     use rc_net::referee::RefereeDecision;
     loop {
         match decision {
-            RefereeDecision::Reconnect { reason } => conn.close(0u32.into(), reason.as_bytes()),
+            RefereeDecision::Reconnect { reason } => {
+                // Close alone is not a redial: mark this connection so its own
+                // session loop turns the local close into Rejoin::Lost.
+                inbox.rollback_exhausted.store(true, Ordering::Release);
+                log!("path_referee: reconnect reason={reason}; path rollback exhausted");
+                conn.close(0u32.into(), reason.as_bytes());
+            }
             RefereeDecision::Keep => {}
             RefereeDecision::Failover { epoch, path_id, reason }
             | RefereeDecision::StartTrial { epoch, path_id, reason }
@@ -911,6 +934,10 @@ mod tests {
         assert!(matches!(old_video.try_recv(), Ok(RxEvent::ExpectPathEpoch(1))));
         assert!(new.ack.try_recv().is_err() && new.delivery.try_recv().is_err());
         assert!(new_wire.try_recv().is_err() && new_video.try_recv().is_err());
+        // A retired connection's rollback flag cannot mark its replacement.
+        old.rollback_flag().store(true, Ordering::Release);
+        assert!(old.rollback_flag().load(Ordering::Acquire));
+        assert!(!new.rollback_flag().load(Ordering::Acquire));
         drop(old);
         assert!(old_ctl.ack.is_closed() && old_delivery.send(snap).is_err());
         // The new attempt can legitimately use the same epoch.
