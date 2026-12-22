@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<defs>
+  <linearGradient id="bg-back" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient>
+  <linearGradient id="bg-front" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient>
+</defs>
+<!-- icon.svg redrawn on the 24 px grid for icon.ico: whole pixels, the cursor as pixels. -->
+<rect x="8" y="2" width="15" height="11.5" rx="2.1" fill="url(#bg-back)"/>
+<rect x="9.5" y="5" width="12" height="7" rx="1" fill="#FFFFFF" fill-opacity="0.38"/>
+<rect x="1" y="8" width="16.5" height="13.5" rx="2.3" fill="url(#bg-front)"/>
+<rect x="2.8" y="9.3" width="2.5" height="1.2" rx="0.5" fill="#9EC8F7"/>
+<rect x="2.3" y="11.4" width="13.9" height="8.8" rx="1.1" fill="#1F375B" fill-opacity="0.84"/>
+<g shape-rendering="crispEdges">
+  <path fill="#1A2F4E" d="M15,10h1v1h-1zM15,11h2v1h-2zM15,12h1v1h-1zM17,12h1v1h-1zM15,13h1v1h-1zM18,13h1v1h-1zM15,14h1v1h-1zM19,14h1v1h-1zM15,15h1v1h-1zM20,15h1v1h-1zM15,16h1v1h-1zM21,16h1v1h-1zM15,17h1v1h-1zM22,17h1v1h-1zM15,18h1v1h-1zM20,18h3v1h-3zM15,19h1v1h-1zM17,19h1v1h-1zM20,19h1v1h-1zM15,20h2v1h-2zM18,20h1v1h-1zM21,20h1v1h-1zM18,21h1v1h-1zM21,21h1v1h-1zM19,22h2v1h-2z"/>
+  <path fill="#FFFFFF" d="M16,12h1v1h-1zM16,13h2v1h-2zM16,14h3v1h-3zM16,15h4v1h-4zM16,16h5v1h-5zM16,17h3v1h-3zM16,18h3v1h-3zM16,19h1v1h-1zM18,19h1v1h-1zM19,20h1v1h-1zM19,21h1v1h-1z"/>
+  <path fill="#C6DEF8" d="M19,17h3v1h-3zM19,18h1v1h-1zM19,19h1v1h-1zM20,20h1v1h-1zM20,21h1v1h-1z"/>
+</g>
+</svg>

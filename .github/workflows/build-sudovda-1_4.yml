@@ -1,0 +1,32 @@
+name: Build SudoVDA 1.4 (SDR)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and sign the x64 package
+        shell: pwsh
+        env:
+          SUDOVDA_SIGN_PFX_B64: ${{ secrets.SUDOVDA_SIGN_PFX_B64 }}
+          SUDOVDA_SIGN_PFX_PASS: ${{ secrets.SUDOVDA_SIGN_PFX_PASS }}
+        run: ./tools/sudovda-1_4/build.ps1 -OutputDirectory "$env:RUNNER_TEMP/sudovda-v1_4-x64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sudovda-v1_4-x64
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/sudovda-v1_4-x64/SudoVDA.dll
+            ${{ runner.temp }}/sudovda-v1_4-x64/SudoVDA.inf
+            ${{ runner.temp }}/sudovda-v1_4-x64/sudovda.cat
+            ${{ runner.temp }}/sudovda-v1_4-x64/sudovda.cer

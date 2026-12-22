@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Remote Control</string>
+	<key>CFBundleExecutable</key>
+	<string>remote-control</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.rc.remote-control</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Remote Control</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Remote Control 在局域网里查找和直连你的其他电脑与手机。Remote Control finds and connects directly to your other computers and phones on the local network.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Remote Control 在“终端”里打开远程命令行。Remote Control opens remote shells in Terminal.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Remote Control 捕获系统音频，在远程控制时把这台 Mac 的声音传给主控端。Remote Control captures system audio to stream this Mac's sound to the controller during remote control.</string>
+</dict>
+</plist>

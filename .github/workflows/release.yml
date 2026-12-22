@@ -1,0 +1,669 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "pc-v*"
+      - "android-v*"
+      - "macos-v*"
+      - "linux-v*"
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1, ios-v1.3.1); leave empty to build only"
+        required: false
+        default: ""
+      target:
+        description: "Which client(s) to build"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - all
+          - pc
+          - android
+          - macos
+          - linux
+          - ios
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      build_windows: ${{ steps.detect.outputs.build_windows }}
+      build_android: ${{ steps.detect.outputs.build_android }}
+      build_macos: ${{ steps.detect.outputs.build_macos }}
+      build_linux: ${{ steps.detect.outputs.build_linux }}
+      build_ios: ${{ steps.detect.outputs.build_ios }}
+    steps:
+      - id: detect
+        shell: bash
+        run: |
+          TAG=""
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+
+          # Strip pc- / android- / macos- / linux- / ios- / v prefix so build scripts receive pure semver
+          VERSION="${TAG#pc-}"
+          VERSION="${VERSION#android-}"
+          VERSION="${VERSION#macos-}"
+          VERSION="${VERSION#linux-}"
+          VERSION="${VERSION#ios-}"
+          VERSION="${VERSION#v}"
+
+          TARGET="${{ inputs.target || 'auto' }}"
+          if [[ "$TARGET" == "auto" ]]; then
+            if [[ "$TAG" == pc-v* ]]; then
+              TARGET="pc"
+            elif [[ "$TAG" == android-v* ]]; then
+              TARGET="android"
+            elif [[ "$TAG" == macos-v* ]]; then
+              TARGET="macos"
+            elif [[ "$TAG" == linux-v* ]]; then
+              TARGET="linux"
+            elif [[ "$TAG" == ios-v* ]]; then
+              TARGET="ios"
+            else
+              TARGET="all"
+            fi
+          fi
+
+          BUILD_WINDOWS="false"
+          BUILD_ANDROID="false"
+          BUILD_MACOS="false"
+          BUILD_LINUX="false"
+          BUILD_IOS="false"
+          case "$TARGET" in
+            all)
+              BUILD_WINDOWS="true"
+              BUILD_ANDROID="true"
+              BUILD_MACOS="true"
+              BUILD_LINUX="true"
+              BUILD_IOS="true"
+              ;;
+            pc)
+              BUILD_WINDOWS="true"
+              ;;
+            android)
+              BUILD_ANDROID="true"
+              ;;
+            macos)
+              BUILD_MACOS="true"
+              ;;
+            linux)
+              BUILD_LINUX="true"
+              ;;
+            ios)
+              BUILD_IOS="true"
+              ;;
+          esac
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
+          echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
+          echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
+          echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
+          echo "build_ios=${BUILD_IOS}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX} ios=${BUILD_IOS}"
+
+  windows:
+    needs: [plan]
+    if: needs.plan.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test identity and stream crates
+        run: cargo test --locked -p rc-ident -p rc-stream
+
+      - name: Test Windows updater
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
+
+      - name: Test display fallback without hardware
+        shell: pwsh
+        run: |
+          function Test-DisplayFallback($package, $target, $filter) {
+            cargo test --locked -p $package @target $filter | Tee-Object -Variable result
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($result -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) {
+              throw "Expected display fallback tests in $package ($filter); none ran without skips"
+            }
+          }
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') issue11_
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') privacy::tests
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') display_matrix_tests::
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') vdisplay::tests
+          Test-DisplayFallback rc-viewer @('--lib') issue11_
+
+      - name: Build remote-control.exe
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: cargo build --release --locked -p remote-control
+
+      # While waiting for SignPath's production certificate (Release certificate 2026),
+      # only run test-signing on untagged dry-runs so tagged releases stay cleanly unsigned.
+      - name: Upload unsigned remote-control.exe
+        if: needs.plan.outputs.tag == ''
+        id: upload-unsigned-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64-unsigned
+          path: target/release/remote-control.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign remote-control.exe via SignPath
+        if: needs.plan.outputs.tag == ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 0f3e328c-9878-4e86-bcac-b2f3b2361da5
+          project-slug: remote-control
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-windows
+
+      - name: Verify Authenticode signature
+        if: needs.plan.outputs.tag == ''
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath signed-windows/remote-control.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if (-not $sig.SignerCertificate) {
+            throw "Expected an Authenticode signature on signed-windows/remote-control.exe"
+          }
+
+      - name: Upload signed remote-control.exe
+        if: needs.plan.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: signed-windows/remote-control.exe
+          if-no-files-found: error
+
+      - name: Upload unsigned remote-control.exe for tagged release
+        if: needs.plan.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: target/release/remote-control.exe
+          if-no-files-found: error
+
+  android:
+    needs: [plan]
+    if: needs.plan.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Build librc_android.so
+        run: |
+          JNI=apps/rc-android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -P 29 -o "$JNI" build --profile android-dist --locked -p rc-android
+          find "$JNI/arm64-v8a" -type f ! -name librc_android.so -delete
+          ls -l "$JNI/arm64-v8a"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run Android unit tests
+        run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+
+      - name: Build remote-control.apk
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          RC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
+          gradle --no-daemon -p apps/rc-android :app:assembleRelease
+          rm -f "$RC_ANDROID_KEYSTORE_PATH"
+          # Without the keystore Gradle would quietly emit *-unsigned.apk; fail instead.
+          mkdir -p dist
+          cp apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk dist/remote-control.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-android-arm64
+          path: dist/remote-control.apk
+          if-no-files-found: error
+
+  macos:
+    needs: [plan]
+    if: needs.plan.outputs.build_macos == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build remote-control (macOS ${{ matrix.arch }})
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p remote-control
+
+      - name: Package Remote Control.app
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bash apps/remote-control/macos/make-app.sh \
+            "target/${{ matrix.target }}/release/remote-control" \
+            "target/macos-${{ matrix.arch }}"
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            "target/macos-${{ matrix.arch }}/Remote Control.app" \
+            "dist/remote-control-macos-${{ matrix.arch }}.zip"
+          ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-macos-${{ matrix.arch }}
+          path: dist/remote-control-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  linux:
+    needs: [plan]
+    if: needs.plan.outputs.build_linux == 'true'
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        flavor: [headless, desktop-legacy, desktop]
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, baseline: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, baseline: quay.io/pypa/manylinux_2_28_aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RC_BUILD_VERSION: ${{ needs.plan.outputs.version || '0.0.0' }}
+      FLAVOR: ${{ matrix.flavor }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build in the target userspace
+        env:
+          IMAGE: ${{ matrix.flavor == 'desktop' && 'ubuntu:24.04' || matrix.baseline }}
+        run: |
+          dpkg --validate-version "$RC_BUILD_VERSION"
+          docker run --rm -i -v "$PWD:/src" -w /src -v "$(rustc --print sysroot):/rust:ro" \
+            -e RC_BUILD_VERSION -e FLAVOR "$IMAGE" bash -euo pipefail <<'BUILD'
+          export PATH="/rust/bin:$PATH"
+          args=()
+          if [[ $FLAVOR == desktop ]]; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              binutils build-essential ca-certificates cmake git pkg-config libclang-dev \
+              libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev libx11-dev \
+              libwayland-dev libegl-dev libvulkan-dev libpulse-dev
+          else
+            dnf install -y cmake pkgconf-pkg-config
+            args+=(--no-default-features)
+            if [[ $FLAVOR == desktop-legacy ]]; then
+              dnf install -y pulseaudio-libs-devel
+              args+=(--features desktop)
+            fi
+          fi
+          cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
+          strip --strip-all target/release/remote-control
+          BUILD
+
+      - name: Validate and package on the native Ubuntu runner
+        run: |
+          opts=()
+          if [[ $FLAVOR != desktop ]]; then opts+=(--max-glibc 2.28); fi
+          if [[ $FLAVOR == desktop-legacy ]]; then opts+=(--suffix -legacy); fi
+          if [[ $FLAVOR != headless ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpulse0 libpipewire-0.3-0t64
+          fi
+          bash .github/scripts/package-linux.sh target/release/remote-control "${FLAVOR%-legacy}" \
+            "$ARCH" "$RC_BUILD_VERSION" dist "${opts[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: ${{ matrix.flavor == 'headless' && 'dist/*.tar.gz' || 'dist/*.deb' }}
+          if-no-files-found: error
+
+  linux-smoke:
+    needs: linux
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        flavor: [headless, desktop-legacy]
+        image: ['almalinux:8', 'debian:11', 'debian:12', 'ubuntu:20.04', 'ubuntu:22.04', 'ubuntu:24.04']
+        exclude:
+          - { flavor: desktop-legacy, image: 'almalinux:8' }
+        include:
+          - { arch: amd64, flavor: desktop, image: 'ubuntu:24.04' }
+          - { arch: arm64, flavor: desktop, image: 'ubuntu:24.04' }
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: dist
+      - name: Smoke the published package format
+        env:
+          IMAGE: ${{ matrix.image }}
+          FLAVOR: ${{ matrix.flavor }}
+        run: |
+          docker run --rm -i -v "$PWD/dist:/dist:ro" -e FLAVOR -e IMAGE "$IMAGE" bash -euo pipefail <<'SMOKE'
+          if [[ $FLAVOR == headless ]]; then
+            if [[ $IMAGE == almalinux:8 ]]; then
+              dnf install -y tar gzip libgcc
+            fi
+            tar -xzf /dist/*.tar.gz -C /tmp --strip-components=1
+            bin=/tmp/remote-control
+          else
+            if [[ $IMAGE == debian:11 ]]; then
+              sed -i 's|deb\.debian\.org|archive.debian.org|g; s|security\.debian\.org|archive.debian.org|g' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+            fi
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /dist/*.deb
+            bin=/usr/bin/remote-control
+          fi
+          libs=$(ldd "$bin")
+          echo "$libs"
+          [[ $libs != *"not found"* ]]
+          "$bin" --version
+          "$bin" --help
+          if [[ $FLAVOR != headless ]]; then
+            "$bin" selftest-codec
+          fi
+          SMOKE
+
+  ios:
+    needs: [plan]
+    if: needs.plan.outputs.build_ios == 'true'
+    runs-on: macos-26-intel
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      XCODEGEN_VERSION: 2.42.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        run: |
+          developer=$(python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, re
+
+          installs = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              contents = app.resolve() / "Contents"
+              if not (contents / "Developer/usr/bin/xcodebuild").is_file():
+                  continue
+              with (contents / "version.plist").open("rb") as f:
+                  info = plistlib.load(f)
+              version = tuple(map(int, re.findall(r"\d+", info["CFBundleShortVersionString"])))
+              build = re.split(r"(\d+)", info.get("ProductBuildVersion", ""))
+              installs.append((version, tuple(int(s) if s.isdigit() else s for s in build), contents))
+          if not installs:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(installs)[2] / "Developer")
+          PY
+          )
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          echo "Using $developer"
+
+      - name: Check Rust, C and Swift bridge surfaces
+        run: python3 -I apps/rc-ios/scripts/check-bridge.py
+
+      - name: Type-check iOS Swift sources
+        working-directory: apps/rc-ios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
+          subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+          PY
+
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Test rc-ios crate
+        run: cargo test --locked -p rc-ios
+
+      - name: Generate Xcode project
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd apps/rc-ios
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+
+      - name: Build RcCore.xcframework
+        run: bash apps/rc-ios/scripts/build-core.sh
+
+      - name: Build unsigned IPA
+        shell: bash
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cd apps/rc-ios
+          VERSION="$RC_BUILD_VERSION"
+          if [[ -z "$VERSION" ]]; then
+            VERSION=$(ruby -ryaml -e 'puts YAML.load_file("project.yml").fetch("settings").fetch("base").fetch("MARKETING_VERSION")')
+          fi
+          xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" -quiet
+          APP=build/dd/Build/Products/Release-iphoneos/RemoteControl.app
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../remote-control-ios-unsigned.ipa Payload)
+          python3 -I scripts/verify-ipa.py build/remote-control-ios-unsigned.ipa "$VERSION" "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-ios-unsigned
+          path: apps/rc-ios/build/remote-control-ios-unsigned.ipa
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, windows, android, macos, linux, linux-smoke, ios]
+    if: >-
+      always()
+      && needs.plan.outputs.tag != ''
+      && needs.plan.result == 'success'
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.android.result == 'success' || needs.android.result == 'skipped')
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+      && (needs.plan.outputs.build_linux != 'true' || (needs.linux.result == 'success' && needs.linux-smoke.result == 'success'))
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success' || needs.ios.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_windows == 'true'
+        with:
+          name: remote-control-windows-x86_64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_android == 'true'
+        with:
+          name: remote-control-android-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-x86_64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-legacy-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-legacy-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_ios == 'true'
+        with:
+          name: remote-control-ios-unsigned
+          path: release-dist
+
+      - name: Generate and sign latest.json
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
+          INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
+          OUT_MANIFEST: release-dist/latest.json
+          GITHUB_REPO: ${{ github.repository }}
+          CNB_REPO: peteroooooooo/remote-control
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: node .github/scripts/publish-release.mjs --manifest
+
+      - name: Prepare release notes header
+        id: notes
+        shell: bash
+        run: |
+          {
+            echo "body<<EOF"
+            if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
+              echo '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。'
+            fi
+            if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
+              if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
+                echo ""
+              fi
+              echo '> **iOS 测试版说明**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          files: release-dist/*
+          body: ${{ steps.notes.outputs.body }}
+          generate_release_notes: true
+          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
+
+      - name: Sync release to CNB
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          ASSETS_DIR: release-dist
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'release-dist/latest.json' || '' }}
+          CNB_REPO: peteroooooooo/remote-control
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: node .github/scripts/publish-release.mjs --sync-cnb

@@ -1,0 +1,498 @@
+diff --git a/Virtual Display Driver (HDR)/SudoVDA/Driver.cpp b/Virtual Display Driver (HDR)/SudoVDA/Driver.cpp
+index 8e906a7..3c46797 100644
+--- a/Virtual Display Driver (HDR)/SudoVDA/Driver.cpp	
++++ b/Virtual Display Driver (HDR)/SudoVDA/Driver.cpp	
+@@ -39,15 +39,12 @@ std::mutex monitorListOp;
+ std::queue<size_t> freeConnectorSlots;
+ std::list<IndirectMonitorContext*> monitorCtxList;
+ 
+-bool isHDRSupported = false;
+ bool testMode = false;
+ DWORD watchdogTimeout = 3; // seconds
+ DWORD watchdogCountdown = 0;
+ std::thread watchdogThread;
+ 
+ DWORD MaxVirtualMonitorCount = 10;
+-IDDCX_BITS_PER_COMPONENT SDRBITS = IDDCX_BITS_PER_COMPONENT_8;
+-IDDCX_BITS_PER_COMPONENT HDRBITS = IDDCX_BITS_PER_COMPONENT_10;
+ 
+ #pragma region SampleMonitors
+ 
+@@ -156,19 +153,9 @@ static inline void FillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& Mode, DWORD W
+ 	Mode.AdditionalSignalInfo.vSyncFreqDivider = bMonitorMode ? 0 : 1;
+ 	Mode.AdditionalSignalInfo.videoStandard = 255;
+ 
+-	DWORD Denominator = 1000;
+-
+-	if (isHDRSupported) {
+-		if (VSync < 1000) {
+-			VSync *= 1000;
+-		}
+-	} else {
+-		if (VSync % 1000 > 500) {
+-			VSync = (VSync / 1000) + 1;
+-		} else {
+-			VSync /= 1000;
+-		}
+-		Denominator = 1;
++	const DWORD Denominator = 1;
++	if (VSync >= 1000) {
++		VSync = (VSync + 500) / 1000;
+ 	}
+ 
+ 	Mode.vSyncFreq.Numerator = VSync;
+@@ -192,18 +179,6 @@ static IDDCX_MONITOR_MODE CreateIddCxMonitorMode(DWORD Width, DWORD Height, DWOR
+ 	return Mode;
+ }
+ 
+-static IDDCX_MONITOR_MODE2 CreateIddCxMonitorMode2(DWORD Width, DWORD Height, DWORD VSync, IDDCX_MONITOR_MODE_ORIGIN Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER)
+-{
+-	IDDCX_MONITOR_MODE2 Mode = {};
+-
+-	Mode.Size = sizeof(Mode);
+-	Mode.Origin = Origin;
+-	Mode.BitsPerComponent.Rgb = SDRBITS | HDRBITS;
+-	FillSignalInfo(Mode.MonitorVideoSignalInfo, Width, Height, VSync, true);
+-
+-	return Mode;
+-}
+-
+ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD VSync)
+ {
+ 	IDDCX_TARGET_MODE Mode = {};
+@@ -214,17 +189,6 @@ static IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD Width, DWORD Height, DWORD
+ 	return Mode;
+ }
+ 
+-static IDDCX_TARGET_MODE2 CreateIddCxTargetMode2(DWORD Width, DWORD Height, DWORD VSync)
+-{
+-	IDDCX_TARGET_MODE2 Mode = {};
+-
+-	Mode.Size = sizeof(Mode);
+-	Mode.BitsPerComponent.Rgb = SDRBITS | HDRBITS;
+-	FillSignalInfo(Mode.TargetVideoSignalInfo.targetVideoSignalInfo, Width, Height, VSync, false);
+-
+-	return Mode;
+-}
+-
+ #pragma endregion
+ 
+ extern "C" DRIVER_INITIALIZE DriverEntry;
+@@ -243,14 +207,6 @@ EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES SudoVDAMonitorQueryModes;
+ EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN SudoVDAMonitorAssignSwapChain;
+ EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN SudoVDAMonitorUnassignSwapChain;
+ 
+-EVT_IDD_CX_ADAPTER_QUERY_TARGET_INFO SudoVDAAdapterQueryTargetInfo;
+-EVT_IDD_CX_MONITOR_SET_DEFAULT_HDR_METADATA SudoVDAMonitorSetDefaultHdrMetadata;
+-EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION2 SudoVDAParseMonitorDescription2;
+-EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES2 SudoVDAMonitorQueryModes2;
+-EVT_IDD_CX_ADAPTER_COMMIT_MODES2 SudoVDAAdapterCommitModes2;
+-
+-EVT_IDD_CX_MONITOR_SET_GAMMA_RAMP SudoVDAMonitorSetGammaRamp;
+-
+ struct IndirectDeviceContextWrapper
+ {
+ 	IndirectDeviceContext* pContext;
+@@ -336,27 +292,6 @@ void LoadSettings() {
+ 		MaxVirtualMonitorCount = _maxMonitorCount;
+ 	}
+ 
+-	// Query SDRBits
+-	DWORD _sdrBits;
+-	bufferSize = sizeof(DWORD);
+-	lResult = RegQueryValueExW(hKey, L"sdrBits", NULL, NULL, (LPBYTE)&_sdrBits, &bufferSize);
+-	if (lResult == ERROR_SUCCESS) {
+-		if (_sdrBits == 10) {
+-			SDRBITS = IDDCX_BITS_PER_COMPONENT_10;
+-		}
+-	}
+-
+-	// Query HDRBits
+-	DWORD _hdrBits;
+-	bufferSize = sizeof(DWORD);
+-	lResult = RegQueryValueExW(hKey, L"hdrBits", NULL, NULL, (LPBYTE)&_hdrBits, &bufferSize);
+-	if (lResult == ERROR_SUCCESS) {
+-		if (_hdrBits == 12) {
+-			HDRBITS = IDDCX_BITS_PER_COMPONENT_12;
+-		}
+-	}
+-
+-	// Close the registry key
+ 	RegCloseKey(hKey);
+ }
+ 
+@@ -484,20 +419,9 @@ NTSTATUS SudoVDADeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT pDeviceInit)
+ 	IddConfig.EvtIddCxMonitorAssignSwapChain = SudoVDAMonitorAssignSwapChain;
+ 	IddConfig.EvtIddCxMonitorUnassignSwapChain = SudoVDAMonitorUnassignSwapChain;
+ 
+-	if (IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterQueryTargetInfo))
+-	{
+-		isHDRSupported = true;
+-		IddConfig.EvtIddCxAdapterQueryTargetInfo = SudoVDAAdapterQueryTargetInfo;
+-		IddConfig.EvtIddCxMonitorSetDefaultHdrMetaData = SudoVDAMonitorSetDefaultHdrMetadata;
+-		IddConfig.EvtIddCxParseMonitorDescription2 = SudoVDAParseMonitorDescription2;
+-		IddConfig.EvtIddCxMonitorQueryTargetModes2 = SudoVDAMonitorQueryModes2;
+-		IddConfig.EvtIddCxAdapterCommitModes2 = SudoVDAAdapterCommitModes2;
+-		IddConfig.EvtIddCxMonitorSetGammaRamp = SudoVDAMonitorSetGammaRamp;
+-	} else {
+-		IddConfig.EvtIddCxParseMonitorDescription = SudoVDAParseMonitorDescription;
+-		IddConfig.EvtIddCxMonitorQueryTargetModes = SudoVDAMonitorQueryModes;
+-		IddConfig.EvtIddCxAdapterCommitModes = SudoVDAAdapterCommitModes;
+-	}
++	IddConfig.EvtIddCxParseMonitorDescription = SudoVDAParseMonitorDescription;
++	IddConfig.EvtIddCxMonitorQueryTargetModes = SudoVDAMonitorQueryModes;
++	IddConfig.EvtIddCxAdapterCommitModes = SudoVDAAdapterCommitModes;
+ 
+ 	Status = IddCxDeviceInitConfig(pDeviceInit, &IddConfig);
+ 	if (!NT_SUCCESS(Status))
+@@ -668,25 +592,9 @@ void SwapChainProcessor::RunCore()
+ 	{
+ 		ComPtr<IDXGIResource> AcquiredBuffer;
+ 
+-		IDXGIResource* pSurface;
+-
+-		if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
+-			IDARG_IN_RELEASEANDACQUIREBUFFER2 BufferInArgs = {};
+-			BufferInArgs.Size = sizeof(BufferInArgs);
+-			IDARG_OUT_RELEASEANDACQUIREBUFFER2 Buffer = {};
+-			hr = IddCxSwapChainReleaseAndAcquireBuffer2(m_hSwapChain, &BufferInArgs, &Buffer);
+-			pSurface = Buffer.MetaData.pSurface;
+-		}
+-		else
+-		{
+-			IDARG_OUT_RELEASEANDACQUIREBUFFER Buffer = {};
+-			hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &Buffer);
+-			pSurface = Buffer.MetaData.pSurface;
+-		}
+-
+-		// Ask for the next buffer from the producer
+-		// IDARG_OUT_RELEASEANDACQUIREBUFFER Buffer = {};
+-		// hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &Buffer);
++		IDARG_OUT_RELEASEANDACQUIREBUFFER buffer = {};
++		hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
++		IDXGIResource* pSurface = buffer.MetaData.pSurface;
+ 
+ 		// AcquireBuffer immediately returns STATUS_PENDING if no buffer is yet available
+ 		if (hr == E_PENDING)
+@@ -792,10 +700,6 @@ void IndirectDeviceContext::InitAdapter()
+ 	IDDCX_ADAPTER_CAPS AdapterCaps = {};
+ 	AdapterCaps.Size = sizeof(AdapterCaps);
+ 
+-	if (IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2)) {
+-		AdapterCaps.Flags = IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16;
+-	}
+-
+ 	// Declare basic feature support for the adapter (required)
+ 	AdapterCaps.MaxMonitorsSupported = MaxVirtualMonitorCount;
+ 	AdapterCaps.EndPointDiagnostics.Size = sizeof(AdapterCaps.EndPointDiagnostics);
+@@ -1049,18 +953,6 @@ NTSTATUS SudoVDAAdapterCommitModes(IDDCX_ADAPTER AdapterObject, const IDARG_IN_C
+ 	return STATUS_SUCCESS;
+ }
+ 
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAAdapterCommitModes2(
+-	IDDCX_ADAPTER AdapterObject,
+-	const IDARG_IN_COMMITMODES2* pInArgs
+-)
+-{
+-	UNREFERENCED_PARAMETER(AdapterObject);
+-	UNREFERENCED_PARAMETER(pInArgs);
+-
+-	return STATUS_SUCCESS;
+-}
+-
+ _Use_decl_annotations_
+ NTSTATUS SudoVDAParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* pInArgs, IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs)
+ {
+@@ -1151,94 +1043,6 @@ NTSTATUS SudoVDAParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION*
+ 	}
+ }
+ 
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAParseMonitorDescription2(
+-	const IDARG_IN_PARSEMONITORDESCRIPTION2* pInArgs,
+-	IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs
+-)
+-{
+-	if (pInArgs->MonitorDescription.DataSize != sizeof(edid_base))
+-		return STATUS_INVALID_PARAMETER;
+-
+-	pOutArgs->MonitorModeBufferOutputCount = std::size(s_DefaultModes);
+-
+-	VirtualMonitorMode* pPreferredMode = nullptr;
+-
+-	for (auto &it: monitorCtxList) {
+-		if (memcmp(pInArgs->MonitorDescription.pData, it->pEdidData, sizeof(edid_base)) == 0) {
+-			if (it->preferredMode.Width) {
+-				// We're adding 10 different modes, 1 original and 4 scaled x doubled refresh rate
+-				pOutArgs->MonitorModeBufferOutputCount += std::size(mode_scale_factors) * 2;
+-				pPreferredMode = &it->preferredMode;
+-			}
+-			break;
+-		}
+-	}
+-
+-	if (pInArgs->MonitorModeBufferInputCount < pOutArgs->MonitorModeBufferOutputCount)
+-	{
+-		// Return success if there was no buffer, since the caller was only asking for a count of modes
+-		return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+-	}
+-	else
+-	{
+-		float vsyncMultiplier = 1;
+-
+-		if (pPreferredMode && pPreferredMode->VSync) {
+-			float fVSync = (float)pPreferredMode->VSync / 1000;
+-			vsyncMultiplier = fVSync / round(fVSync);
+-			if (vsyncMultiplier > 1) {
+-				vsyncMultiplier = 1;
+-			}
+-		}
+-
+-		for (DWORD ModeIndex = 0; ModeIndex < std::size(s_DefaultModes); ModeIndex++) {
+-			auto vsyncTarget = s_DefaultModes[ModeIndex].VSync;
+-			if (vsyncMultiplier != 1 && !(vsyncTarget % 1000)) {
+-				vsyncTarget = (DWORD)(vsyncTarget * vsyncMultiplier);
+-			}
+-			pInArgs->pMonitorModes[ModeIndex] = CreateIddCxMonitorMode2(
+-				s_DefaultModes[ModeIndex].Width,
+-				s_DefaultModes[ModeIndex].Height,
+-				vsyncTarget,
+-				IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR
+-			);
+-		}
+-
+-		if (pPreferredMode && pPreferredMode->Width) {
+-			auto width = pPreferredMode->Width;
+-			auto height = pPreferredMode->Height;
+-			auto vsync = pPreferredMode->VSync;
+-
+-			for (uint8_t idx = 0; idx < std::size(mode_scale_factors); idx++) {
+-				auto scalc_factor = mode_scale_factors[idx];
+-				auto _width = width * scalc_factor / 100;
+-				auto _height = height * scalc_factor / 100;
+-
+-				pInArgs->pMonitorModes[std::size(s_DefaultModes) + idx * 2] = CreateIddCxMonitorMode2(
+-					_width,
+-					_height,
+-					vsync,
+-					IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR
+-				);
+-
+-				pInArgs->pMonitorModes[std::size(s_DefaultModes) + idx * 2 + 1] = CreateIddCxMonitorMode2(
+-					_width,
+-					_height,
+-					vsync,
+-					IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR
+-				);
+-			}
+-
+-			pOutArgs->PreferredMonitorModeIdx = std::size(s_DefaultModes);
+-		} else {
+-			pOutArgs->PreferredMonitorModeIdx = 1;
+-		}
+-
+-		return STATUS_SUCCESS;
+-	}
+-}
+-
+ _Use_decl_annotations_
+ NTSTATUS SudoVDAMonitorGetDefaultModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* pInArgs, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* pOutArgs)
+ {
+@@ -1342,74 +1146,6 @@ NTSTATUS SudoVDAMonitorQueryModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_QU
+ 	return STATUS_SUCCESS;
+ }
+ 
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAMonitorQueryModes2(IDDCX_MONITOR MonitorObject, const IDARG_IN_QUERYTARGETMODES2* pInArgs, IDARG_OUT_QUERYTARGETMODES* pOutArgs)
+-{
+-	UNREFERENCED_PARAMETER(MonitorObject);
+-
+-	pOutArgs->TargetModeBufferOutputCount = (UINT) std::size(s_DefaultModes);
+-
+-	auto* pMonitorContextWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
+-
+-	if (pMonitorContextWrapper->pContext->preferredMode.Width) {
+-		pOutArgs->TargetModeBufferOutputCount += std::size(mode_scale_factors) * 2;
+-	}
+-
+-	if (pInArgs->TargetModeBufferInputCount >= pOutArgs->TargetModeBufferOutputCount) {
+-		vector<IDDCX_TARGET_MODE2> TargetModes;
+-
+-		auto width = pMonitorContextWrapper->pContext->preferredMode.Width;
+-		auto height = pMonitorContextWrapper->pContext->preferredMode.Height;
+-		auto vsync = pMonitorContextWrapper->pContext->preferredMode.VSync;
+-
+-		float vsyncMultiplier = 1;
+-
+-		{
+-			float fVSync = (float)vsync / 1000;
+-			vsyncMultiplier = fVSync / round(fVSync);
+-			if (vsyncMultiplier > 1) {
+-				vsyncMultiplier = 1;
+-			}
+-		}
+-
+-		for (size_t i = 0; i < std::size(s_DefaultModes); i++) {
+-			auto vsyncTarget = s_DefaultModes[i].VSync;
+-			if (vsyncMultiplier != 1 && !(vsyncTarget % 1000)) {
+-				vsyncTarget = (DWORD)(vsyncTarget * vsyncMultiplier);
+-			}
+-			TargetModes.push_back(CreateIddCxTargetMode2(
+-				s_DefaultModes[i].Width,
+-				s_DefaultModes[i].Height,
+-				vsyncTarget
+-			));
+-		}
+-
+-		for (uint8_t idx = 0; idx < std::size(mode_scale_factors); idx++) {
+-			auto scalc_factor = mode_scale_factors[idx];
+-			auto _width = width * scalc_factor / 100;
+-			auto _height = height * scalc_factor / 100;
+-
+-			TargetModes.push_back(CreateIddCxTargetMode2(
+-				_width,
+-				_height,
+-				vsync
+-			));
+-
+-			TargetModes.push_back(CreateIddCxTargetMode2(
+-				_width,
+-				_height,
+-				vsync * 2
+-			));
+-		}
+-
+-		copy(TargetModes.begin(), TargetModes.end(), pInArgs->pTargetModes);
+-	} else if (pInArgs->TargetModeBufferInputCount != 0) {
+-		return STATUS_BUFFER_TOO_SMALL;
+-	}
+-
+-	return STATUS_SUCCESS;
+-}
+-
+ _Use_decl_annotations_
+ NTSTATUS SudoVDAMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject, const IDARG_IN_SETSWAPCHAIN* pInArgs)
+ {
+@@ -1436,45 +1172,6 @@ NTSTATUS SudoVDAMonitorUnassignSwapChain(IDDCX_MONITOR MonitorObject)
+ 	return STATUS_SUCCESS;
+ }
+ 
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAAdapterQueryTargetInfo(
+-	IDDCX_ADAPTER AdapterObject,
+-	IDARG_IN_QUERYTARGET_INFO* pInArgs,
+-	IDARG_OUT_QUERYTARGET_INFO* pOutArgs
+-)
+-{
+-	UNREFERENCED_PARAMETER(AdapterObject);
+-	UNREFERENCED_PARAMETER(pInArgs);
+-	pOutArgs->TargetCaps = IDDCX_TARGET_CAPS_HIGH_COLOR_SPACE | IDDCX_TARGET_CAPS_WIDE_COLOR_SPACE;
+-	pOutArgs->DitheringSupport.Rgb = HDRBITS;
+-
+-	return STATUS_SUCCESS;
+-}
+-
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAMonitorSetDefaultHdrMetadata(
+-	IDDCX_MONITOR MonitorObject,
+-	const IDARG_IN_MONITOR_SET_DEFAULT_HDR_METADATA* pInArgs
+-)
+-{
+-	UNREFERENCED_PARAMETER(MonitorObject);
+-	UNREFERENCED_PARAMETER(pInArgs);
+-
+-	return STATUS_SUCCESS;
+-}
+-
+-_Use_decl_annotations_
+-NTSTATUS SudoVDAMonitorSetGammaRamp(
+-	IDDCX_MONITOR MonitorObject,
+-	const IDARG_IN_SET_GAMMARAMP* pInArgs
+-)
+-{
+-	UNREFERENCED_PARAMETER(MonitorObject);
+-	UNREFERENCED_PARAMETER(pInArgs);
+-
+-	return STATUS_SUCCESS;
+-}
+-
+ #pragma endregion
+ 
+ VOID SudoVDAIoDeviceControl(
+diff --git a/Virtual Display Driver (HDR)/SudoVDA/SudoVDA.vcxproj b/Virtual Display Driver (HDR)/SudoVDA/SudoVDA.vcxproj
+index 3b2b0fc..414e6ed 100644
+--- a/Virtual Display Driver (HDR)/SudoVDA/SudoVDA.vcxproj	
++++ b/Virtual Display Driver (HDR)/SudoVDA/SudoVDA.vcxproj	
+@@ -65,7 +65,7 @@
+     <UMDF_VERSION_MINOR>25</UMDF_VERSION_MINOR>
+     <IndirectDisplayDriver>true</IndirectDisplayDriver>
+     <IDDCX_VERSION_MAJOR>1</IDDCX_VERSION_MAJOR>
+-    <IDDCX_VERSION_MINOR>10</IDDCX_VERSION_MINOR>
++    <IDDCX_VERSION_MINOR>4</IDDCX_VERSION_MINOR>
+     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
+   </PropertyGroup>
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+@@ -75,7 +75,7 @@
+     <UMDF_VERSION_MINOR>25</UMDF_VERSION_MINOR>
+     <IndirectDisplayDriver>true</IndirectDisplayDriver>
+     <IDDCX_VERSION_MAJOR>1</IDDCX_VERSION_MAJOR>
+-    <IDDCX_VERSION_MINOR>10</IDDCX_VERSION_MINOR>
++    <IDDCX_VERSION_MINOR>4</IDDCX_VERSION_MINOR>
+     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
+   </PropertyGroup>
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'" Label="Configuration">
+@@ -85,7 +85,7 @@
+     <UMDF_VERSION_MINOR>25</UMDF_VERSION_MINOR>
+     <IndirectDisplayDriver>true</IndirectDisplayDriver>
+     <IDDCX_VERSION_MAJOR>1</IDDCX_VERSION_MAJOR>
+-    <IDDCX_VERSION_MINOR>10</IDDCX_VERSION_MINOR>
++    <IDDCX_VERSION_MINOR>4</IDDCX_VERSION_MINOR>
+     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
+   </PropertyGroup>
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+@@ -95,7 +95,7 @@
+     <UMDF_VERSION_MINOR>25</UMDF_VERSION_MINOR>
+     <IndirectDisplayDriver>true</IndirectDisplayDriver>
+     <IDDCX_VERSION_MAJOR>1</IDDCX_VERSION_MAJOR>
+-    <IDDCX_VERSION_MINOR>10</IDDCX_VERSION_MINOR>
++    <IDDCX_VERSION_MINOR>4</IDDCX_VERSION_MINOR>
+     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
+   </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+@@ -134,7 +134,7 @@
+       <EnablePREfast>true</EnablePREfast>
+       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <AdditionalIncludeDirectories>$(ProjectDir)..\..\Common\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+-      <AdditionalOptions>/D_ATL_NO_WIN_SUPPORT /DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
++      <AdditionalOptions>/D_ATL_NO_WIN_SUPPORT /DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
+     </ClCompile>
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);OneCoreUAP.lib;avrt.lib</AdditionalDependencies>
+@@ -152,7 +152,7 @@
+       <EnablePREfast>true</EnablePREfast>
+       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <AdditionalIncludeDirectories>$(ProjectDir)..\..\Common\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+-      <AdditionalOptions>/D_ATL_NO_WIN_SUPPORT /DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
++      <AdditionalOptions>/D_ATL_NO_WIN_SUPPORT /DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
+     </ClCompile>
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);OneCoreUAP.lib;avrt.lib</AdditionalDependencies>
+@@ -170,7 +170,7 @@
+       <ExceptionHandling>Sync</ExceptionHandling>
+       <EnablePREfast>true</EnablePREfast>
+       <AdditionalIncludeDirectories>$(ProjectDir)..\..\Common\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+-      <AdditionalOptions>/DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
++      <AdditionalOptions>/DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
+     </ClCompile>
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);OneCoreUAP.lib;avrt.lib</AdditionalDependencies>
+@@ -184,7 +184,7 @@
+       <ExceptionHandling>Sync</ExceptionHandling>
+       <EnablePREfast>true</EnablePREfast>
+       <AdditionalIncludeDirectories>$(ProjectDir)..\..\Common\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+-      <AdditionalOptions>/DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=10 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
++      <AdditionalOptions>/DUMDF_DRIVER /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %(AdditionalOptions)</AdditionalOptions>
+     </ClCompile>
+     <Link>
+       <AdditionalDependencies>%(AdditionalDependencies);OneCoreUAP.lib;avrt.lib</AdditionalDependencies>

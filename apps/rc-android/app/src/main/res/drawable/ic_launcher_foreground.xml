@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 1:1 match of Windows remote-control assets/icon.svg centered in Android adaptive safe zone -->
+    <group
+        android:scaleX="0.27"
+        android:scaleY="0.27"
+        android:translateX="19.44"
+        android:translateY="19.71">
+
+        <!-- Back window (top-right) -->
+        <path android:pathData="M108,30 H216 A22,22 0 0,1 238,52 V124 A22,22 0 0,1 216,146 H108 A22,22 0 0,1 86,124 V52 A22,22 0 0,1 108,30 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="238"
+                    android:endY="146"
+                    android:startX="86"
+                    android:startY="30"
+                    android:type="linear">
+                    <item
+                        android:color="#B5D2F2"
+                        android:offset="0" />
+                    <item
+                        android:color="#7DA6D8"
+                        android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Back window inner pane -->
+        <path
+            android:fillAlpha="0.38"
+            android:fillColor="#FFFFFF"
+            android:pathData="M108,60 H216 A10,10 0 0,1 226,70 V124 A10,10 0 0,1 216,134 H108 A10,10 0 0,1 98,124 V70 A10,10 0 0,1 108,60 Z" />
+
+        <!-- Front window (bottom-left) -->
+        <path android:pathData="M42,92 H160 A24,24 0 0,1 184,116 V200 A24,24 0 0,1 160,224 H42 A24,24 0 0,1 18,200 V116 A24,24 0 0,1 42,92 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="184"
+                    android:endY="224"
+                    android:startX="18"
+                    android:startY="92"
+                    android:type="linear">
+                    <item
+                        android:color="#4C76AD"
+                        android:offset="0" />
+                    <item
+                        android:color="#2E5180"
+                        android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Overlap glass sheen clipped to front window -->
+        <group>
+            <clip-path android:pathData="M42,92 H160 A24,24 0 0,1 184,116 V200 A24,24 0 0,1 160,224 H42 A24,24 0 0,1 18,200 V116 A24,24 0 0,1 42,92 Z" />
+            <path
+                android:fillAlpha="0.10"
+                android:fillColor="#FFFFFF"
+                android:pathData="M108,30 H216 A22,22 0 0,1 238,52 V124 A22,22 0 0,1 216,146 H108 A22,22 0 0,1 86,124 V52 A22,22 0 0,1 108,30 Z" />
+        </group>
+
+        <!-- Front window top-left accent pill -->
+        <path
+            android:fillColor="#9EC8F7"
+            android:pathData="M37,104 H49 A4,4 0 0,1 53,108 V111 A4,4 0 0,1 49,115 H37 A4,4 0 0,1 33,111 V108 A4,4 0 0,1 37,104 Z" />
+
+        <!-- Front window soft deep mist-blue screen interior -->
+        <path android:pathData="M41,124 H161 A11,11 0 0,1 172,135 V201 A11,11 0 0,1 161,212 H41 A11,11 0 0,1 30,201 V135 A11,11 0 0,1 41,124 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="143.6"
+                    android:endY="212"
+                    android:startX="30"
+                    android:startY="124"
+                    android:type="linear">
+                    <item
+                        android:color="#D6223B61"
+                        android:offset="0" />
+                    <item
+                        android:color="#D61A2F4F"
+                        android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Subtle rim highlight on front window -->
+        <path
+            android:pathData="M42,94 H160 A22,22 0 0,1 182,116 V200 A22,22 0 0,1 160,222 H42 A22,22 0 0,1 20,200 V116 A22,22 0 0,1 42,94 Z"
+            android:strokeWidth="3.5">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="101"
+                    android:endY="222"
+                    android:startX="101"
+                    android:startY="94"
+                    android:type="linear">
+                    <item
+                        android:color="#57FFFFFF"
+                        android:offset="0" />
+                    <item
+                        android:color="#0FFFFFFF"
+                        android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Crisp vertical-left pixel mouse cursor -->
+        <path
+            android:fillColor="#1A2F4E"
+            android:pathData="M155,121h6.4v6.4h-6.4zM155,127.4h12.8v6.4h-12.8zM155,133.8h6.4v6.4h-6.4zM167.8,133.8h6.4v6.4h-6.4zM155,140.2h6.4v6.4h-6.4zM174.2,140.2h6.4v6.4h-6.4zM155,146.6h6.4v6.4h-6.4zM180.6,146.6h6.4v6.4h-6.4zM155,153h6.4v6.4h-6.4zM187,153h6.4v6.4h-6.4zM155,159.4h6.4v6.4h-6.4zM193.4,159.4h6.4v6.4h-6.4zM155,165.8h6.4v6.4h-6.4zM199.8,165.8h6.4v6.4h-6.4zM155,172.2h6.4v6.4h-6.4zM187,172.2h19.2v6.4h-19.2zM155,178.6h6.4v6.4h-6.4zM167.8,178.6h6.4v6.4h-6.4zM187,178.6h6.4v6.4h-6.4zM155,185h12.8v6.4h-12.8zM174.2,185h6.4v6.4h-6.4zM193.4,185h6.4v6.4h-6.4zM174.2,191.4h6.4v6.4h-6.4zM193.4,191.4h6.4v6.4h-6.4zM180.6,197.8h12.8v6.4h-12.8z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M161.4,133.8h6.4v6.4h-6.4zM161.4,140.2h12.8v6.4h-12.8zM161.4,146.6h19.2v6.4h-19.2zM161.4,153h25.6v6.4h-25.6zM161.4,159.4h32v6.4h-32zM161.4,165.8h19.2v6.4h-19.2zM161.4,172.2h19.2v6.4h-19.2zM161.4,178.6h6.4v6.4h-6.4zM174.2,178.6h6.4v6.4h-6.4zM180.6,185h6.4v6.4h-6.4zM180.6,191.4h6.4v6.4h-6.4z" />
+        <path
+            android:fillColor="#C6DEF8"
+            android:pathData="M180.6,165.8h19.2v6.4h-19.2zM180.6,172.2h6.4v6.4h-6.4zM180.6,178.6h6.4v6.4h-6.4zM187,185h6.4v6.4h-6.4zM187,191.4h6.4v6.4h-6.4z" />
+    </group>
+</vector>

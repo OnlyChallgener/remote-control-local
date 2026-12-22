@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions（使用交流 / 网络排查 / 功能讨论）
+    url: https://github.com/Peteroooooooo/remote-control/discussions
+    about: 日常使用求助、自建中转配置、经验分享与功能想法，请优先来这里交流
+  - name: QQ 交流群
+    url: https://qm.qq.com/q/lFZXQWzKuW
+    about: 实时交流使用体验、网络排查与自建中转
+  - name: Telegram 交流群
+    url: https://t.me/+ajbWIp_ct8kwNzc0
+    about: 实时交流使用体验、网络排查与自建中转
+  - name: LINUX DO 讨论帖
+    url: https://linux.do/t/topic/3382510
+    about: 中文社区讨论与更新交流

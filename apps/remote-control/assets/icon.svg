@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<!-- The design as drawn spans x 18-238, y 30-224; scaled by 12/11 about its centre it spans x 8-248, near the edges like Windows' own app icons, so it looks as big as they do. Rendered at 32, 40, 48, 64 and 256 px into icon.ico. -->
+<defs>
+  <linearGradient id="bg-back" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient>
+  <linearGradient id="bg-front" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient>
+  <linearGradient id="bg-inner" x1="0" y1="0" x2="0.8" y2="1"><stop offset="0" stop-color="#223B61" stop-opacity="0.84"/><stop offset="1" stop-color="#1A2F4F" stop-opacity="0.84"/></linearGradient>
+  <linearGradient id="rim-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.34"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient>
+  <clipPath id="cp-front"><rect x="18" y="92" width="166" height="132" rx="24"/></clipPath>
+</defs>
+<g transform="translate(-11.636 -10.545) scale(1.0909)">
+  <rect x="86" y="30" width="152" height="116" rx="22" fill="url(#bg-back)"/>
+  <rect x="98" y="60" width="128" height="74" rx="10" fill="#FFFFFF" fill-opacity="0.38"/>
+  <rect x="18" y="92" width="166" height="132" rx="24" fill="url(#bg-front)"/>
+  <rect x="86" y="30" width="152" height="116" rx="22" fill="#FFFFFF" fill-opacity="0.10" clip-path="url(#cp-front)"/>
+  <rect x="33" y="104" width="20" height="11" rx="4" fill="#9EC8F7"/>
+  <rect x="30" y="124" width="142" height="88" rx="11" fill="url(#bg-inner)"/>
+  <rect x="20" y="94" width="162" height="128" rx="22" fill="none" stroke="url(#rim-hi)" stroke-width="3.5"/>
+  <g shape-rendering="crispEdges">
+    <path fill="#1A2F4E" d="M155,121h6.4v6.4h-6.4zM155,127.4h12.8v6.4h-12.8zM155,133.8h6.4v6.4h-6.4zM167.8,133.8h6.4v6.4h-6.4zM155,140.2h6.4v6.4h-6.4zM174.2,140.2h6.4v6.4h-6.4zM155,146.6h6.4v6.4h-6.4zM180.6,146.6h6.4v6.4h-6.4zM155,153h6.4v6.4h-6.4zM187,153h6.4v6.4h-6.4zM155,159.4h6.4v6.4h-6.4zM193.4,159.4h6.4v6.4h-6.4zM155,165.8h6.4v6.4h-6.4zM199.8,165.8h6.4v6.4h-6.4zM155,172.2h6.4v6.4h-6.4zM187,172.2h19.2v6.4h-19.2zM155,178.6h6.4v6.4h-6.4zM167.8,178.6h6.4v6.4h-6.4zM187,178.6h6.4v6.4h-6.4zM155,185h12.8v6.4h-12.8zM174.2,185h6.4v6.4h-6.4zM193.4,185h6.4v6.4h-6.4zM174.2,191.4h6.4v6.4h-6.4zM193.4,191.4h6.4v6.4h-6.4zM180.6,197.8h12.8v6.4h-12.8z"/>
+    <path fill="#FFFFFF" d="M161.4,133.8h6.4v6.4h-6.4zM161.4,140.2h12.8v6.4h-12.8zM161.4,146.6h19.2v6.4h-19.2zM161.4,153h25.6v6.4h-25.6zM161.4,159.4h32v6.4h-32zM161.4,165.8h19.2v6.4h-19.2zM161.4,172.2h19.2v6.4h-19.2zM161.4,178.6h6.4v6.4h-6.4zM174.2,178.6h6.4v6.4h-6.4zM180.6,185h6.4v6.4h-6.4zM180.6,191.4h6.4v6.4h-6.4z"/>
+    <path fill="#C6DEF8" d="M180.6,165.8h19.2v6.4h-19.2zM180.6,172.2h6.4v6.4h-6.4zM180.6,178.6h6.4v6.4h-6.4zM187,185h6.4v6.4h-6.4zM187,191.4h6.4v6.4h-6.4z"/>
+  </g>
+</g>
+</svg>

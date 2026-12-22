@@ -1,0 +1,23 @@
+target/
+/rc-relay-state/
+/measurements-raw
+/docs/*
+!/docs/index.html
+!/docs/desktop.html
+!/docs/android.html
+!/docs/macos.html
+!/docs/ios.html
+!/docs/guides/
+!/docs/images/
+/scripts/
+*.csv
+*.key
+*.lnk
+
+# Local release output
+/dist/
+
+# Local scratch build dirs
+/target-*/
+/video/
+.agent-bridge/

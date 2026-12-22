@@ -1,0 +1,22 @@
+[package]
+name = "rc-ios"
+description = "C ABI over the mobile controller engine for the iOS / iPadOS app"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow = "1.0.104"
+rc-mobile = { path = "../rc-mobile" }
+rc-viewer = { path = "../rc-viewer" }
+serde_json = "1"
+
+# libc 0.2.190 and later limit the net/route.h constants (RTM_*, RTAX_*) to macOS, and netwatch uses
+# them on iOS too. Pinning here holds the whole workspace on 0.2.189 until netwatch or libc
+# fixes that.
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "=0.2.189"
+tracing = { version = "0.1", features = ["release_max_level_off"] }

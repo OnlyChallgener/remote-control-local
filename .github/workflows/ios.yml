@@ -1,0 +1,136 @@
+name: iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label
+        type: string
+        default: macos-26-intel
+        required: true
+
+jobs:
+  ios:
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      XCODEGEN_VERSION: 2.42.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        run: |
+          version=$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0]).fetch("settings").fetch("base").fetch("MARKETING_VERSION")' apps/rc-ios/project.yml)
+          if [[ "$GITHUB_REF_NAME" != "ios-v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME differs from MARKETING_VERSION $version"
+            exit 1
+          fi
+
+      - name: Select newest installed Xcode
+        run: |
+          developer=$(python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, re
+
+          installs = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              contents = app.resolve() / "Contents"
+              if not (contents / "Developer/usr/bin/xcodebuild").is_file():
+                  continue
+              with (contents / "version.plist").open("rb") as f:
+                  info = plistlib.load(f)
+              version = tuple(map(int, re.findall(r"\d+", info["CFBundleShortVersionString"])))
+              build = re.split(r"(\d+)", info.get("ProductBuildVersion", ""))
+              installs.append((version, tuple(int(s) if s.isdigit() else s for s in build), contents))
+          if not installs:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(installs)[2] / "Developer")
+          PY
+          )
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          echo "Using $DEVELOPER_DIR"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the Rust, C and Swift bridge surfaces
+        run: python3 -I apps/rc-ios/scripts/check-bridge.py
+
+      - name: Type-check the complete iOS app against its C interface
+        working-directory: apps/rc-ios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
+          subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+          PY
+
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+          cache-on-failure: true
+
+      - name: Rust tests
+        run: |
+          cargo test --locked -p rc-proto -p rc-stream -p rc-ios
+          cargo test --locked -p rc-android --lib
+
+      - name: Generate Xcode project
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd apps/rc-ios
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+
+      - name: Logic tests (simulator)
+        id: simulator_tests
+        timeout-minutes: 20
+        run: |
+          cd apps/rc-ios
+          SIM=$(python3 scripts/select-simulator.py)
+          xcrun simctl bootstatus "$SIM" -b
+          xcodebuild test -project RemoteControl.xcodeproj -scheme RemoteControlLogicTests \
+            -destination "id=$SIM" -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/LogicTests.xcresult" \
+            -only-testing:RemoteControlTests -quiet
+
+      - name: Save failed simulator test report
+        if: ${{ failure() && steps.simulator_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-logic-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/LogicTests.xcresult
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Build RcCore.xcframework (Rust engine)
+        run: bash apps/rc-ios/scripts/build-core.sh
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          cd apps/rc-ios
+          xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" -quiet
+          APP=build/dd/Build/Products/Release-iphoneos/RemoteControl.app
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../remote-control.ipa Payload)
+          version=$(ruby -ryaml -e 'puts YAML.load_file("project.yml").fetch("settings").fetch("base").fetch("MARKETING_VERSION")')
+          python3 -I scripts/verify-ipa.py build/remote-control.ipa "$version" "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-ios-unsigned
+          path: apps/rc-ios/build/remote-control.ipa
+          if-no-files-found: error

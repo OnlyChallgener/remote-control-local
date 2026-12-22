@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Minimalist remote display frame with transparent screen cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.5,3.5 H19.5 A2.5,2.5 0 0,1 22,6 V14 A2.5,2.5 0 0,1 19.5,16.5 H4.5 A2.5,2.5 0 0,1 2,14 V6 A2.5,2.5 0 0,1 4.5,3.5 Z M5,5.5 A1,1 0 0,0 4,6.5 V13.5 A1,1 0 0,0 5,14.5 H19 A1,1 0 0,0 20,13.5 V6.5 A1,1 0 0,0 19,5.5 Z" />
+
+    <!-- Minimalist remote pointer inside display -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M9.5,7.2 L9.5,13.0 L11.1,11.4 L14.3,11.4 Z" />
+
+    <!-- Minimalist display stand neck and pill base -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M11,16.5 H13 V19 H11 Z M8,19 H16 A1,1 0 0,1 16,21 H8 A1,1 0 0,1 8,19 Z" />
+</vector>

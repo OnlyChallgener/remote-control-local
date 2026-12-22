@@ -1,0 +1,61 @@
+name: Local Windows build
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RC_DISTRIBUTION: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: local-windows-release
+
+      - name: Build portable Windows EXE
+        run: cargo build --release --locked -p remote-control --bin remote-control
+
+      - name: Verify version resource and record SHA-256
+        id: verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $props = Get-Content -Raw -LiteralPath local-build.properties | ConvertFrom-StringData
+          $version = $props.version
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-local\.([1-9][0-9]*)$') {
+            throw 'Expected the local Windows version X.Y.Z-local.N'
+          }
+          $expectedFixed = $version.Replace('-local.', '.')
+          $exe = Get-Item -LiteralPath 'target/release/remote-control.exe' -ErrorAction Stop
+          $info = $exe.VersionInfo
+          $fileFixed = ($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+          $productFixed = ($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.'
+          if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version -or
+              $fileFixed -ne $expectedFixed -or $productFixed -ne $expectedFixed) {
+            throw "Unexpected EXE versions: file=$($info.FileVersion) ($fileFixed), product=$($info.ProductVersion) ($productFixed); expected $version ($expectedFixed)"
+          }
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Set-Content -LiteralPath "$($exe.FullName).sha256" -Encoding ascii
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "Verified $version; fixed file/product $expectedFixed; SHA-256 $hash"
+
+      - name: Upload unsigned portable EXE and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64-${{ steps.verify.outputs.version }}-unsigned
+          path: |
+            target/release/remote-control.exe
+            target/release/remote-control.exe.sha256
+          if-no-files-found: error
+          retention-days: 3

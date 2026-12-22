@@ -1,0 +1,161 @@
+name: rc-relay Docker
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "relay-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag to create/update a GitHub Release with Linux binaries (e.g. relay-v1.2.4)"
+        required: false
+        default: ""
+        type: string
+
+env:
+  IMAGE: ghcr.io/peteroooooooo/rc-relay
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/rc-relay/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/Peteroooooooo/remote-control
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.description=Self-hosted relay for remote-control
+          outputs: type=image,"name=${{ env.IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rc-relay-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rc-relay-${{ matrix.arch }}
+
+      - name: Export digest and Linux binary
+        run: |
+          mkdir -p /tmp/digests /tmp/bins
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+          cid=$(docker create --platform "${{ matrix.platform }}" "${{ env.IMAGE }}@${digest}")
+          docker cp "$cid:/usr/local/bin/rc-relay" /tmp/bins/rc-relay
+          docker rm -f "$cid"
+          chmod +x /tmp/bins/rc-relay
+          tar -C /tmp/bins -czf "/tmp/bins/rc-relay-linux-${{ matrix.arch }}.tar.gz" rc-relay
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: /tmp/bins/rc-relay-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/bins
+          pattern: binary-*
+          merge-multiple: true
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-alpha') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-pre') }}
+            type=match,pattern=^(?:relay-)?v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$,group=1
+            type=match,pattern=^(?:relay-)?v(\d+\.\d+)\.\d+$,group=1
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          TAGS=""
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAGS="$TAGS --tag $tag"
+          done <<< "${{ steps.meta.outputs.tags }}"
+          if [ -n "$TAGS" ]; then
+            docker buildx imagetools create $TAGS \
+              $(printf "${{ env.IMAGE }}@sha256:%s " *)
+          else
+            echo "No image tags configured for this ref; skipping manifest push."
+          fi
+
+      - name: Attach Linux binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG=""
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping binary upload."
+            exit 0
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz \
+              --repo "${{ github.repository }}" \
+              --latest=false \
+              --title "$TAG" \
+              --notes "Self-hosted relay binary (Linux amd64/arm64) + Docker image (\`ghcr.io/peteroooooooo/rc-relay:latest\`)."
+          fi

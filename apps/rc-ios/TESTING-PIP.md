@@ -1,0 +1,12 @@
+# Picture in Picture — device acceptance
+
+Use a physical iPad or iPhone and a compatible Windows host. Display a seconds counter or a moving window on the PC; a retained still image is not evidence of continued streaming. Record device, OS, app build, host version and outcome. Simulator logic tests do not verify AVKit playback or iOS background scheduling.
+
+- [ ] With remote audio **off**, open a live fullscreen desktop. In **More**, tap **Start Picture in Picture**. Confirm there is one system PiP window with advancing video and no audio. Switch apps for over four minutes and restore using the system return button. Confirm the original desktop is interactive, no new consent prompt, no stuck modifier or mouse button.
+- [ ] Repeat with remote audio enabled and audible, then with local stream volume at zero. Audio follows the original stream settings; PiP must not change PC speaker volume or force the audio setting on. Test muting and unmuting while PiP is open, and playback through a Bluetooth device.
+- [ ] Enter the background **without** starting PiP. No window appears. Return after a few seconds (fresh picture), and after more than three minutes (session ends). Repeat with Control Center only: no new PiP and no unnecessary reconnect.
+- [ ] Close an active PiP window while still in another app. Sound and moving video stop. Returning within three minutes resumes; returning after more than three minutes ends the session. Time already spent watching PiP must not count toward that limit.
+- [ ] Try starting then immediately backgrounding, pausing from system controls, repeatedly starting/stopping, and interruption by a call or lock. A request that never becomes active must not bypass ordinary background suspension. A failed/cancelled request must not start later on its own.
+- [ ] Disconnect the host, remove/change the captured display, or force a reconnect during start and during playback. The old PiP window closes and never shows a second host. Reconnect, wait for a live picture, and start a fresh PiP manually.
+- [ ] In a window-focused or zoomed session, verify PiP shows the **whole streamed display** without the app toolbar. A missing monitor, paused stream or pending initial frame must not offer an actionable Start button.
+- [ ] On unsupported hardware, check that the control is unavailable. On a supported device where AVKit refuses PiP, check that the app remains usable, reports failure and does not leave audio active after ordinary backgrounding.

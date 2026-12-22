@@ -1,0 +1,13 @@
+[package]
+name = "rc-proto"
+description = "Cross-platform protocol wire format and video reorder logic for remote-control"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+bytes = "1.12.1"
+
+[dev-dependencies]
+serde_json = "1"

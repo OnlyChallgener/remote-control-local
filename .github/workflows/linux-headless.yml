@@ -1,0 +1,96 @@
+name: Linux headless
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "linux-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check dependencies, build and test in manylinux
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src -v "$(rustc --print sysroot):/rust:ro" \
+            -e CARGO_PROFILE_DEV_DEBUG=0 quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail <<'BUILD'
+          export PATH="/rust/bin:$PATH"
+          dnf install -y cmake pkgconf-pkg-config
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          cargo tree --locked -p remote-control --no-default-features -e normal,build --prefix none --format '{p}' > deps.txt
+          if grep -E '^(pipewire|libspa|ffmpeg|winit|egui|eframe|wgpu|clang-sys|libclang)([- ]|$)' deps.txt; then
+            echo 'Unexpected desktop/build dependency' >&2
+            exit 1
+          fi
+          cargo build --locked -p remote-control --no-default-features
+          # Apply the warning gate to this binary, not vendored dependencies.
+          cargo rustc --locked -p remote-control --no-default-features --bin remote-control -- -D warnings
+          # File transfer rejects root (geteuid() == 0); run compiled test binaries as an unprivileged user.
+          test_home=$(mktemp -d)
+          chown nobody "$test_home"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="runuser -u nobody -- env HOME=$test_home SHELL=/bin/sh" \
+            cargo test --locked -p remote-control --no-default-features --bin remote-control
+          rm -rf "$test_home"
+          ldd target/debug/remote-control | tee libs.txt
+          grep -F 'libc.so.6' libs.txt
+          if grep -E 'not found|lib(pipewire|spa-|avcodec|avformat|avutil|swscale|clang|X11|xcb|wayland|gtk|vulkan|EGL|GL)' libs.txt; then
+            echo 'Unexpected native dependency' >&2
+            exit 1
+          fi
+          strip --strip-all target/debug/remote-control
+          BUILD
+      - name: Check ELF baseline and package the tested CLI
+        run: |
+          bin=target/debug/remote-control
+          version=$("$bin" --version)
+          bash .github/scripts/package-linux.sh "$bin" headless amd64 "${version#remote-control }" dist --max-glibc 2.28
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headless-glibc228
+          path: target/debug/remote-control
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, 'almalinux:8']
+    runs-on: ${{ matrix.os == 'almalinux:8' && 'ubuntu-24.04' || matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: headless-glibc228
+          path: bin
+      - name: Smoke the same glibc 2.28 binary on Ubuntu loopback only
+        if: matrix.os != 'almalinux:8'
+        run: |
+          chmod +x bin/remote-control
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+          '
+      - name: Smoke on isolated AlmaLinux 8 loopback
+        if: matrix.os == 'almalinux:8'
+        run: |
+          chmod +x bin/remote-control
+          docker build -t rc-alma-smoke - <<'IMAGE'
+          FROM almalinux:8
+          RUN dnf install -y python39 libgcc
+          IMAGE
+          docker run --rm --network none --user nobody -v "$PWD:/src:ro" -w /src \
+            rc-alma-smoke python3.9 -I .github/scripts/smoke-linux-headless.py bin/remote-control

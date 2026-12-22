@@ -1,0 +1,8 @@
+allprojects {
+    plugins.withId('com.android.application') {
+        androidComponents.finalizeDsl { android ->
+            android.buildTypes.debug.applicationIdSuffix = '.recoverytest'
+            android.buildTypes.debug.resValue('string', 'app_name', 'Remote Control Test')
+        }
+    }
+}

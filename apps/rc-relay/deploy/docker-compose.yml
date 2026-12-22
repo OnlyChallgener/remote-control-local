@@ -1,0 +1,33 @@
+# rc-relay with Docker Compose (ready to paste into Portainer / 1Panel / Dockge).
+#
+# Pulls the pre-built multi-arch image (`linux/amd64` and `linux/arm64`).
+# To build from source instead, run from the workspace root:
+#   docker build -f apps/rc-relay/Dockerfile -t ghcr.io/peteroooooooo/rc-relay:latest .
+#
+# First start: `docker logs rc-relay` shows the relay code to paste into
+# the app (设置 -> 自建中转). Manage codes & devices: `docker exec -it rc-relay ui`.
+
+services:
+  rc-relay:
+    image: ghcr.io/peteroooooooo/rc-relay:latest
+    container_name: rc-relay
+    restart: unless-stopped
+    # Host network lets the relay discover the server's public IPv4 and IPv6
+    # addresses directly. If your panel disallows host mode, remove this line,
+    # map `ports: ["7843:7843/tcp", "7843:7843/udp", "7842:7842/udp"]`, and set RC_RELAY_PUBLIC.
+    network_mode: host
+    volumes:
+      - rc-relay:/var/lib/rc-relay
+    # environment:
+    #   # Instead of the addresses found at start (e.g. behind 1:1 NAT or bridge mode):
+    #   # one per IP family, or a domain name.
+    #   RC_RELAY_PUBLIC: "203.0.113.7,2001:db8::7"
+    # With a domain name and a certificate for it, mount a config file
+    # (see deploy/config.example.toml) and start with `--config`:
+    #   command: ["--config", "/etc/rc-relay/config.toml", "serve"]
+    #   volumes:
+    #     - ./config.toml:/etc/rc-relay/config.toml:ro
+    #     - /etc/letsencrypt:/etc/letsencrypt:ro
+
+volumes:
+  rc-relay:

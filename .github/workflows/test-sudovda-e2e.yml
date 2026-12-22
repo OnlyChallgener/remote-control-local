@@ -1,0 +1,439 @@
+name: E2E Test SudoVDA Dual-Driver (Win10/Server2022)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  e2e-windows-2022:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check OS and IddCx version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS: $($os.Caption) | Version: $($os.Version) | Build: $($os.BuildNumber)"
+          $iddcx = Join-Path $env:SystemRoot 'System32\drivers\UMDF\IddCx.dll'
+          if (-not (Test-Path -LiteralPath $iddcx)) {
+            throw "IddCx.dll not found at $iddcx"
+          }
+          $ver = (Get-Item -LiteralPath $iddcx).VersionInfo
+          Write-Host "IddCx.dll: FileVersion=$($ver.FileVersion) ProductVersion=$($ver.ProductVersion)"
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $isAdmin = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "Running as Administrator: $isAdmin"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run vdisplay_driver unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p remote-control vdisplay_driver::tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build remote-control (debug)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p remote-control
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: E2E - Code 31 repro, auto-recovery with v1_4, IOCTL add/remove, clean uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+          $exe = Join-Path $PWD 'target\debug\remote-control.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Binary not found: $exe" }
+
+          function Invoke-Rc {
+            param([string[]]$ArgsList)
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+            foreach ($a in $ArgsList) { [void]$psi.ArgumentList.Add($a) }
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+            $stderrTask = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            return [PSCustomObject]@{
+              ExitCode = $p.ExitCode
+              StdOut   = $stdoutTask.GetAwaiter().GetResult()
+              StdErr   = $stderrTask.GetAwaiter().GetResult()
+            }
+          }
+
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class SudoE2E {
+              public const uint DIGCF_PRESENT = 0x02;
+              public const uint DIGCF_DEVICEINTERFACE = 0x10;
+              public const uint SPDRP_HARDWAREID = 0x01;
+              public const uint DICD_GENERATE_ID = 0x01;
+              public const uint DIF_REGISTERDEVICE = 0x19;
+              public const uint INSTALLFLAG_FORCE = 0x01;
+              public const uint GENERIC_READ = 0x80000000;
+              public const uint GENERIC_WRITE = 0x40000000;
+              public const uint FILE_SHARE_READ = 0x01;
+              public const uint FILE_SHARE_WRITE = 0x02;
+              public const uint OPEN_EXISTING = 0x03;
+              public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+              public const uint QDC_ALL_PATHS = 0x01;
+
+              public const uint IOCTL_SUDO_VERSION = (0x22u << 16) | (0x8FFu << 2);
+              public const uint IOCTL_SUDO_ADD     = (0x22u << 16) | (0x800u << 2);
+              public const uint IOCTL_SUDO_REMOVE  = (0x22u << 16) | (0x801u << 2);
+              public const uint IOCTL_SUDO_PING    = (0x22u << 16) | (0x888u << 2);
+
+              public static readonly Guid GUID_DEVCLASS_DISPLAY = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+              public static readonly Guid GUID_SUDOVDA = new Guid("E5BCC234-1E0C-418A-A0D4-EF8B7501414D");
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct SP_DEVINFO_DATA {
+                  public uint cbSize;
+                  public Guid ClassGuid;
+                  public uint DevInst;
+                  public IntPtr Reserved;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct SP_DEVICE_INTERFACE_DATA {
+                  public uint cbSize;
+                  public Guid InterfaceClassGuid;
+                  public uint Flags;
+                  public IntPtr Reserved;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct SudoVersion {
+                  public byte Major;
+                  public byte Minor;
+                  public byte Incremental;
+                  public byte TestBuild;
+              }
+
+              [StructLayout(LayoutKind.Sequential, Pack = 1)]
+              public struct SudoAddParams {
+                  public uint Width;
+                  public uint Height;
+                  public uint RefreshRate;
+                  public Guid MonitorGuid;
+                  [MarshalAs(UnmanagedType.ByValArray, SizeConst = 14)]
+                  public byte[] DeviceName;
+                  [MarshalAs(UnmanagedType.ByValArray, SizeConst = 14)]
+                  public byte[] SerialNumber;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct LUID {
+                  public uint LowPart;
+                  public int HighPart;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              public struct SudoAddOut {
+                  public LUID AdapterLuid;
+                  public uint TargetId;
+              }
+
+              [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid ClassGuid, IntPtr hwndParent);
+
+              [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool SetupDiCreateDeviceInfoW(
+                  IntPtr DeviceInfoSet, string DeviceName, ref Guid ClassGuid,
+                  string DeviceDescription, IntPtr hwndParent, uint CreationFlags,
+                  ref SP_DEVINFO_DATA DeviceInfoData);
+
+              [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool SetupDiSetDeviceRegistryPropertyW(
+                  IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData,
+                  uint Property, byte[] PropertyBuffer, uint PropertyBufferSize);
+
+              [DllImport("setupapi.dll", SetLastError = true)]
+              static extern bool SetupDiCallClassInstaller(
+                  uint InstallFunction, IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData);
+
+              [DllImport("setupapi.dll", SetLastError = true)]
+              static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+              [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool UpdateDriverForPlugAndPlayDevicesW(
+                  IntPtr hwndParent, string HardwareId, string FullInfPath,
+                  uint InstallFlags, out bool bRebootRequired);
+
+              [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr SetupDiGetClassDevsW(
+                  ref Guid ClassGuid, IntPtr Enumerator, IntPtr hwndParent, uint Flags);
+
+              [DllImport("setupapi.dll", SetLastError = true)]
+              static extern bool SetupDiEnumDeviceInterfaces(
+                  IntPtr DeviceInfoSet, IntPtr DeviceInfoData, ref Guid InterfaceClassGuid,
+                  uint MemberIndex, ref SP_DEVICE_INTERFACE_DATA DeviceInterfaceData);
+
+              [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool SetupDiGetDeviceInterfaceDetailW(
+                  IntPtr DeviceInfoSet, ref SP_DEVICE_INTERFACE_DATA DeviceInterfaceData,
+                  IntPtr DeviceInterfaceDetailData, uint DeviceInterfaceDetailDataSize,
+                  out uint RequiredSize, IntPtr DeviceInfoData);
+
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr CreateFileW(
+                  string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+                  IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+                  uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool CloseHandle(IntPtr hObject);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool DeviceIoControl(
+                  IntPtr hDevice, uint dwIoControlCode,
+                  IntPtr lpInBuffer, uint nInBufferSize,
+                  IntPtr lpOutBuffer, uint nOutBufferSize,
+                  out uint lpBytesReturned, IntPtr lpOverlapped);
+
+              [DllImport("user32.dll")]
+              static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+              public static int InstallBrokenV1_10(string infPath) {
+                  Guid cls = GUID_DEVCLASS_DISPLAY;
+                  IntPtr hDevInfo = SetupDiCreateDeviceInfoList(ref cls, IntPtr.Zero);
+                  if (hDevInfo == new IntPtr(-1)) throw new Exception("SetupDiCreateDeviceInfoList failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      var devData = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>() };
+                      if (!SetupDiCreateDeviceInfoW(hDevInfo, "Display", ref cls, null, IntPtr.Zero, DICD_GENERATE_ID, ref devData))
+                          throw new Exception("SetupDiCreateDeviceInfoW failed: " + Marshal.GetLastWin32Error());
+
+                      byte[] hwid = Encoding.Unicode.GetBytes("Root\\SudoMaker\\SudoVDA\0\0");
+                      if (!SetupDiSetDeviceRegistryPropertyW(hDevInfo, ref devData, SPDRP_HARDWAREID, hwid, (uint)hwid.Length))
+                          throw new Exception("SetupDiSetDeviceRegistryPropertyW failed: " + Marshal.GetLastWin32Error());
+
+                      if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hDevInfo, ref devData))
+                          throw new Exception("SetupDiCallClassInstaller failed: " + Marshal.GetLastWin32Error());
+
+                      bool reboot;
+                      bool ok = UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, "Root\\SudoMaker\\SudoVDA", infPath, INSTALLFLAG_FORCE, out reboot);
+                      return ok ? 0 : Marshal.GetLastWin32Error();
+                  } finally {
+                      SetupDiDestroyDeviceInfoList(hDevInfo);
+                  }
+              }
+
+              static IntPtr OpenDevice() {
+                  Guid g = GUID_SUDOVDA;
+                  IntPtr hDevInfo = SetupDiGetClassDevsW(ref g, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+                  if (hDevInfo == new IntPtr(-1)) throw new Exception("SetupDiGetClassDevsW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      var ifData = new SP_DEVICE_INTERFACE_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVICE_INTERFACE_DATA>() };
+                      if (!SetupDiEnumDeviceInterfaces(hDevInfo, IntPtr.Zero, ref g, 0, ref ifData))
+                          throw new Exception("SetupDiEnumDeviceInterfaces failed: " + Marshal.GetLastWin32Error());
+                      uint req = 0;
+                      SetupDiGetDeviceInterfaceDetailW(hDevInfo, ref ifData, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                      IntPtr buf = Marshal.AllocHGlobal((int)req);
+                      try {
+                          Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                          if (!SetupDiGetDeviceInterfaceDetailW(hDevInfo, ref ifData, buf, req, out req, IntPtr.Zero))
+                              throw new Exception("SetupDiGetDeviceInterfaceDetailW failed: " + Marshal.GetLastWin32Error());
+                          string path = Marshal.PtrToStringUni(IntPtr.Add(buf, 4));
+                          IntPtr h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                          if (h == new IntPtr(-1)) throw new Exception("CreateFileW failed: " + Marshal.GetLastWin32Error());
+                          return h;
+                      } finally {
+                          Marshal.FreeHGlobal(buf);
+                      }
+                  } finally {
+                      SetupDiDestroyDeviceInfoList(hDevInfo);
+                  }
+              }
+
+              public static string ProbeVersionAndAddRemove() {
+                  IntPtr h = OpenDevice();
+                  try {
+                      uint returned;
+                      // 1. IOCTL_SUDO_VERSION
+                      IntPtr verBuf = Marshal.AllocHGlobal(Marshal.SizeOf<SudoVersion>());
+                      SudoVersion ver;
+                      try {
+                          if (!DeviceIoControl(h, IOCTL_SUDO_VERSION, IntPtr.Zero, 0, verBuf, (uint)Marshal.SizeOf<SudoVersion>(), out returned, IntPtr.Zero))
+                              throw new Exception("IOCTL_SUDO_VERSION failed: " + Marshal.GetLastWin32Error());
+                          ver = Marshal.PtrToStructure<SudoVersion>(verBuf);
+                      } finally {
+                          Marshal.FreeHGlobal(verBuf);
+                      }
+
+                      // 2. IOCTL_SUDO_PING
+                      if (!DeviceIoControl(h, IOCTL_SUDO_PING, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+                          throw new Exception("IOCTL_SUDO_PING failed: " + Marshal.GetLastWin32Error());
+
+                      // 3. Query display config path count before add
+                      uint pathsBefore, modesBefore;
+                      GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out pathsBefore, out modesBefore);
+
+                      // 4. IOCTL_SUDO_ADD (1920x1080 @ 60Hz)
+                      Guid monGuid = Guid.NewGuid();
+                      byte[] nameBytes = new byte[14];
+                      byte[] srcName = Encoding.ASCII.GetBytes("RC Virtual");
+                      Array.Copy(srcName, nameBytes, srcName.Length);
+                      byte[] serialBytes = new byte[14];
+                      byte[] srcSerial = Encoding.ASCII.GetBytes("E2E00001");
+                      Array.Copy(srcSerial, serialBytes, srcSerial.Length);
+
+                      var addParams = new SudoAddParams {
+                          Width = 1920,
+                          Height = 1080,
+                          RefreshRate = 60000,
+                          MonitorGuid = monGuid,
+                          DeviceName = nameBytes,
+                          SerialNumber = serialBytes,
+                      };
+                      int inSize = Marshal.SizeOf<SudoAddParams>();
+                      int outSize = Marshal.SizeOf<SudoAddOut>();
+                      IntPtr inBuf = Marshal.AllocHGlobal(inSize);
+                      IntPtr outBuf = Marshal.AllocHGlobal(outSize);
+                      SudoAddOut addOut;
+                      try {
+                          Marshal.StructureToPtr(addParams, inBuf, false);
+                          if (!DeviceIoControl(h, IOCTL_SUDO_ADD, inBuf, (uint)inSize, outBuf, (uint)outSize, out returned, IntPtr.Zero))
+                              throw new Exception("IOCTL_SUDO_ADD failed: " + Marshal.GetLastWin32Error());
+                          addOut = Marshal.PtrToStructure<SudoAddOut>(outBuf);
+                      } finally {
+                          Marshal.FreeHGlobal(inBuf);
+                          Marshal.FreeHGlobal(outBuf);
+                      }
+
+                      System.Threading.Thread.Sleep(500);
+                      DeviceIoControl(h, IOCTL_SUDO_PING, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+
+                      uint pathsAfter, modesAfter;
+                      GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out pathsAfter, out modesAfter);
+
+                      // 5. IOCTL_SUDO_REMOVE
+                      IntPtr remBuf = Marshal.AllocHGlobal(16);
+                      try {
+                          Marshal.Copy(monGuid.ToByteArray(), 0, remBuf, 16);
+                          if (!DeviceIoControl(h, IOCTL_SUDO_REMOVE, remBuf, 16, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+                              throw new Exception("IOCTL_SUDO_REMOVE failed: " + Marshal.GetLastWin32Error());
+                      } finally {
+                          Marshal.FreeHGlobal(remBuf);
+                      }
+
+                      return String.Format("version={0}.{1}.{2}.{3} luid=0x{4:X8}:{5:X8} target_id={6} paths_before={7} paths_after={8}",
+                          ver.Major, ver.Minor, ver.Incremental, ver.TestBuild,
+                          addOut.AdapterLuid.HighPart, addOut.AdapterLuid.LowPart,
+                          addOut.TargetId, pathsBefore, pathsAfter);
+                  } finally {
+                      CloseHandle(h);
+                  }
+              }
+          }
+          "@
+
+          Write-Host "`n=== [1/5] Pre-install status ==="
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed with $($r.ExitCode)" }
+          if ($r.StdOut -notmatch 'IddCx 1\.4 SDR') {
+            throw "Expected pre-install status to report 'IddCx 1.4 SDR', got:`n$($r.StdOut)"
+          }
+
+          function Get-SudoDevices {
+            $res = @()
+            foreach ($d in @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)) {
+              $hwids = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+              if (($hwids -join ';') -match 'SudoVDA' -or $d.FriendlyName -match 'SudoMaker|SudoVDA') {
+                $res += $d
+              }
+            }
+            return ,$res
+          }
+
+          Write-Host "`n=== [2/4] Silent install via remote-control.exe vdisplay install (expects v1_4 / 2.0.0.1) ==="
+          $r = Invoke-Rc @('vdisplay', 'install')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay install failed ($($r.ExitCode)):`n$($r.StdOut)`n$($r.StdErr)" }
+
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed ($($r.ExitCode))" }
+          if ($r.StdOut -notmatch '已安装') {
+            throw "Expected installed status after vdisplay install, got:`n$($r.StdOut)"
+          }
+
+          $okDevs = Get-SudoDevices
+          if ($okDevs.Count -ne 1) {
+            throw "Expected exactly 1 SudoVDA device after install, found $($okDevs.Count)"
+          }
+          $okProb = (Get-PnpDeviceProperty -InstanceId $okDevs[0].InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+          $okVer  = (Get-PnpDeviceProperty -InstanceId $okDevs[0].InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+          Write-Host "Installed device: InstanceId=$($okDevs[0].InstanceId) Status=$($okDevs[0].Status) ProblemCode=$okProb DriverVersion=$okVer"
+          if ($okDevs[0].Status -ne 'OK' -or ($okProb -and $okProb -ne 0)) {
+            throw "Installed device is not healthy: Status=$($okDevs[0].Status) ProblemCode=$okProb"
+          }
+          if ($okVer -ne '2.0.0.1') {
+            throw "Expected installed DriverVersion 2.0.0.1 (v1_4), got $okVer"
+          }
+
+          Write-Host "`n=== [3/4] Live IOCTL verification (VERSION / PING / ADD 1920x1080@60 / REMOVE) ==="
+          $probe = [SudoE2E]::ProbeVersionAndAddRemove()
+          Write-Host "IOCTL probe result: $probe"
+          if ($probe -notmatch '^version=0\.2\.1\.') {
+            throw "Unexpected SudoVDA protocol version: $probe"
+          }
+
+          Write-Host "`n=== [4/4] Clean uninstall via remote-control.exe vdisplay uninstall ==="
+          $r = Invoke-Rc @('vdisplay', 'uninstall')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay uninstall failed ($($r.ExitCode)):`n$($r.StdOut)`n$($r.StdErr)" }
+          Start-Sleep -Seconds 1
+
+          $leftDevs = Get-SudoDevices
+          if ($leftDevs.Count -ne 0) {
+            throw "Expected 0 SudoVDA devices after uninstall, found $($leftDevs.Count)"
+          }
+
+          $pnpDrivers = (& pnputil /enum-drivers) -join "`n"
+          if ($pnpDrivers -match 'sudovda\.inf') {
+            throw "Expected 0 sudovda.inf OEM driver packages after uninstall"
+          }
+
+          foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
+            foreach ($thumb in @('3C918FC73525AD8B1521B6DB26B71F694277CC49', 'AB013E2628F47194988B91BECE9E8666384465D4')) {
+              $found = Get-ChildItem -Path $store | Where-Object { $_.Thumbprint -eq $thumb }
+              if ($found) {
+                throw "Leftover certificate $thumb still present in $store"
+              }
+            }
+          }
+
+          $r = Invoke-Rc @('vdisplay', 'status')
+          Write-Host $r.StdOut
+          if ($r.StdErr) { Write-Host "STDERR: $($r.StdErr)" }
+          if ($r.ExitCode -ne 0) { throw "vdisplay status failed ($($r.ExitCode))" }
+          if ($r.StdOut -notmatch '未安装') {
+            throw "Expected uninstalled status after uninstall, got:`n$($r.StdOut)"
+          }
+
+          Write-Host "`nALL 4 E2E STAGES PASSED!"

@@ -1,0 +1,9 @@
+[package]
+name = "rc-stream"
+description = "Video datagram framing, repair and byte budgeting for the remote-control project"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+reed-solomon-simd = "3.1.0"

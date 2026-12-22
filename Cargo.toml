@@ -1,0 +1,126 @@
+[workspace]
+resolver = "3"
+members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
+exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+version = "1.3.6"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Optimize third-party dependencies for binary size while keeping our own
+# per-frame / per-packet hot paths at opt-level = 3.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.rc-stream]
+opt-level = 3
+
+[profile.release.package.rc-audio]
+opt-level = 3
+
+# Third-party crates on the per-packet / per-frame path: QUIC, FEC, Opus.
+[profile.release.package.noq-proto]
+opt-level = 3
+
+[profile.release.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.release.package.rusty-opus]
+opt-level = 3
+
+# Size-optimized profile for Android `librc_android.so` (leaves Windows release untouched).
+# Keep default `panic = "unwind"` because transitive Android TLS crates use `catch_unwind`
+# around `ndk_context::android_context()`.
+[profile.android-dist]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.android-dist.package."*"]
+opt-level = "z"
+
+[profile.android-dist.package.rc-android]
+opt-level = 2
+# rc-android becomes librc_android.so; an override for it drops the profile's
+# strip setting, so it is repeated here.
+strip = "symbols"
+
+[profile.android-dist.package.rc-viewer]
+opt-level = 2
+
+[profile.android-dist.package.rc-mobile]
+opt-level = "s"
+
+[profile.android-dist.package.rc-node]
+opt-level = "s"
+
+[profile.android-dist.package.rc-stream]
+opt-level = 3
+
+[profile.android-dist.package.rc-proto]
+opt-level = 2
+
+[profile.android-dist.package.rc-audio]
+opt-level = 3
+
+[profile.android-dist.package.noq-proto]
+opt-level = 3
+
+[profile.android-dist.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.android-dist.package.rusty-opus]
+opt-level = 3
+
+[profile.android-dist.package.iroh]
+opt-level = 2
+
+[profile.android-dist.package.noq]
+opt-level = 2
+
+[profile.android-dist.package.rustls]
+opt-level = 2
+
+[profile.android-dist.package.tokio]
+opt-level = 2
+
+[profile.android-dist.package.bytes]
+opt-level = 2
+
+[profile.android-dist.package.jni]
+opt-level = 2
+
+[profile.android-dist.package.rc-net]
+opt-level = 2
+
+# iOS static library `librc_ios.a` (apps/rc-ios). Xcode links and strips the app, so symbols
+# stay in the archive (`strip` on a static library would remove what the linker needs).
+[profile.ios-dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "none"
+
+# Our relay needs hooks iroh-relay does not have (see vendor/iroh-relay/PATCHES.md).
+# iroh's client side uses the same crate, so everything builds against the patched copy.
+[patch.crates-io]
+iroh-relay = { path = "vendor/iroh-relay" }
+# A connection also gets paths through the other relays when its first one
+# is a relay (see vendor/iroh/PATCHES.md).
+iroh = { path = "vendor/iroh" }
+# netwatch's netdev uses `libc::in6_ifreq`, which libc only has on macOS; this copy builds for
+# iOS too (see vendor/netdev/PATCHES.md).
+netdev = { path = "vendor/netdev" }
+# Windows interface snapshots must not resolve gateway MACs before starting a session.
+netwatch = { path = "vendor/netwatch" }

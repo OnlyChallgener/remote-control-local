@@ -1,0 +1,199 @@
+[package]
+name = "remote-control"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[features]
+# A lobby that draws a made-up device list and does nothing else: no node,
+# no service, no network, no tray icon. For trying out the look next to the
+# real lobby (`--features preview`, run with `lobby --key <a throwaway key>`).
+preview = ["desktop"]
+default = ["desktop", "wayland-host"]
+wayland-host = ["desktop", "dep:pipewire", "dep:ashpd"]
+desktop = [
+    "dep:egui",
+    "dep:egui-winit",
+    "dep:winit",
+    "dep:raw-window-handle",
+    "dep:png",
+    "dep:rc-audio",
+    "dep:rc-stream",
+    "dep:rc-viewer",
+    "dep:reqwest",
+    "dep:rusty-opus",
+    "dep:sha2",
+    "dep:egui-wgpu",
+    "dep:zbus",
+    "dep:futures-util",
+    "dep:x11rb",
+    "dep:pollster",
+    "dep:ksni",
+    "dep:arboard",
+    "tokio/process",
+    "dep:libpulse-binding",
+    "rc-node/doctor",
+]
+
+[dependencies]
+anyhow = "1.0.104"
+bytes = "1.12.1"
+clap = { version = "4.6.7", features = ["derive"] }
+# The lobby: egui + winit + our own D3D11 renderer (`DXGI_SWAP_EFFECT_SEQUENTIAL`)
+# so DWM synchronizes window resize frames atomically with zero stretch/gap; 0.36+ needs Rust 1.95.
+egui = { version = "0.35", default-features = false, features = [], optional = true }
+egui-winit = { version = "0.35", default-features = false, features = [], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
+futures-util = { version = "0.3", optional = true }
+getrandom = "0.4"
+# unstable-custom-transports: only for `path_selector` (see `net::Prefer`).
+# unstable-net-report: only for `doctor` network diagnostics (`Endpoint::net_report`).
+iroh = { version = "1.4.1", default-features = false, features = ["tls-ring", "portmapper", "unstable-custom-transports", "unstable-net-report"] }
+# The same (patched) crate iroh uses; only for the TLS setup of the calls to the own relay.
+iroh-relay = { version = "1.4.1", default-features = false }
+# LAN discovery, connection codes and Doctor need gateway metadata.
+netdev = "0.45"
+# Same version iroh uses; only for the BBR config iroh does not re-export.
+noq-proto = { version = "1.4.0", default-features = false }
+png = { version = "0.17", optional = true }
+# The lobby window's HWND, to colour its frame; the version eframe uses.
+raw-window-handle = { version = "0.6", optional = true }
+rc-audio = { path = "../../crates/rc-audio", optional = true }
+rc-ident = { path = "../../crates/rc-ident" }
+rc-net = { path = "../../crates/rc-net" }
+rc-node = { path = "../../crates/rc-node" }
+rc-proto = { path = "../../crates/rc-proto" }
+# Claiming the own relay and asking it for a code for another computer.
+rc-relay = { path = "../rc-relay", default-features = false }
+rc-stream = { path = "../../crates/rc-stream", optional = true }
+rc-viewer = { path = "../../crates/rc-viewer", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+rusty-opus = { version = "1.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
+ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
+pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
+zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
+x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb", "xfixes"], optional = true }
+egui = { version = "0.35", default-features = false, features = ["default_fonts"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen"], optional = true }
+egui-wgpu = { version = "0.35", features = ["winit"], optional = true }
+pollster = { version = "0.4", optional = true }
+arboard = { version = "3", default-features = false, optional = true }
+ksni = { version = "0.3", features = ["blocking"], optional = true }
+libpulse-binding = { version = "2.30", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+gilrs = "0.11"
+vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
+windows-service = "0.8"
+# `#[implement]` (the clipboard's file data object) names this crate.
+windows-core = "0.62"
+# The same patched netdev used by netwatch; this path only reads addresses.
+netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Environment",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# macOS: the same exe for the Mac. Capture with ScreenCaptureKit, encode and
+# decode with VideoToolbox, input with CoreGraphics events, windows with AppKit
+# (src/mac). The lobby draws egui with wgpu (Metal) instead of D3D11.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+# Re-exports the wgpu it was built with (`egui_wgpu::wgpu`), Metal only.
+egui-wgpu = { version = "0.35", default-features = false, features = ["macos-window-resize-jitter-fix"], optional = true }
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-av-foundation = "0.3"
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-screen-capture-kit = "0.3"
+pollster = { version = "0.4", optional = true }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+# The exe's icon (build.rs); without toml it needs no TOML parser.
+winresource = { version = "0.1.34", default-features = false }
