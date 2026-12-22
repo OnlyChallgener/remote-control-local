@@ -42,6 +42,13 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
+const CMD_OFFLINE: usize = 4;
+#[cfg(rc_local_build)]
+static LOCAL_SERVICE_CONNECTED: AtomicBool = AtomicBool::new(false);
+#[cfg(rc_local_build)]
+pub(super) fn set_local_service_connected(connected: bool) {
+    LOCAL_SERVICE_CONNECTED.store(connected, Ordering::SeqCst);
+}
 const CMD_RESTORE: usize = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
@@ -154,7 +161,7 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 struct Handlers {
     shown: Box<dyn Fn() + Send + Sync>,
-    quit: Box<dyn Fn() + Send + Sync>,
+    quit: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 static HANDLERS: OnceLock<Handlers> = OnceLock::new();
@@ -395,7 +402,9 @@ fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
-        let quit_label = HSTRING::from(crate::i18n::tr("退出", "Quit"));
+        let quit_label = if cfg!(rc_local_build) {
+            HSTRING::from(crate::i18n::tr("退出界面", "Quit Lobby"))
+        } else { HSTRING::from(crate::i18n::tr("退出", "Quit")) };
         let _ = AppendMenuW(m, MF_STRING, CMD_OPEN, &open_label);
         if BOSS.with(|boss| boss.get().is_some()) {
             let label = HSTRING::from(crate::i18n::tr("恢复隐藏窗口", "Restore hidden windows"));
@@ -403,6 +412,11 @@ fn menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, &quit_label);
+        #[cfg(rc_local_build)]
+        if LOCAL_SERVICE_CONNECTED.load(Ordering::SeqCst) {
+            let label = HSTRING::from(crate::i18n::tr("退出并停止后台服务", "Quit and Stop Background Service"));
+            let _ = AppendMenuW(m, MF_STRING, CMD_OFFLINE, &label);
+        }
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // Without this the menu stays open when clicking elsewhere.
@@ -469,7 +483,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_COMMAND if wp.0 & 0xffff == CMD_OPEN => show(),
         WM_COMMAND if wp.0 & 0xffff == CMD_RESTORE => set_boss_hidden(false),
-        WM_COMMAND if wp.0 & 0xffff == CMD_QUIT => {
+        WM_COMMAND if wp.0 & 0xffff == CMD_QUIT || (cfg!(rc_local_build) && wp.0 & 0xffff == CMD_OFFLINE) => {
+            let offline = !cfg!(rc_local_build) || wp.0 & 0xffff == CMD_OFFLINE;
             file_notice::close();
             if !QUITTING.swap(true, Ordering::SeqCst) {
                 set_boss_hidden(false);
@@ -485,9 +500,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     PostQuitMessage(0);
                 }
                 if HANDLERS.get().is_some() {
-                    std::thread::spawn(|| {
+                    std::thread::spawn(move || {
                         if let Some(hs) = HANDLERS.get() {
-                            (hs.quit)();
+                            (hs.quit)(offline);
                         }
                     });
                 }
@@ -508,7 +523,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Puts the icon up, on a thread of its own. `shown`: the window was shown
 /// from the icon (or by a second lobby); `quit`: 退出 in the menu.
-pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn() + Send + Sync + 'static) {
+pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn(bool) + Send + Sync + 'static) {
     let _ = PROFILE.set(win::profile_hash(key));
     let boss_key = Hotkeys::load_for_key(key).get(Action::Boss);
     let _ = HANDLERS.set(Handlers { shown: Box::new(shown), quit: Box::new(quit) });

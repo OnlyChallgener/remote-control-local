@@ -12,7 +12,8 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
             SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -47,6 +48,8 @@ pub fn set_inject_loop_guard(tag: usize) {
 #[derive(Default)]
 struct UiInputState {
     hook: Option<HHOOK>,
+    /// Re-sample local modifiers at capture/re-entry; no global key observation while inactive.
+    snapshot_modifiers: bool,
     router: KeyRouter,
     pending_surrogate: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
@@ -223,7 +226,11 @@ pub(super) fn install_hook() {
             .and_then(|m| SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(m.into()), 0))
     };
     match r {
-        Ok(h) => native_ctx.input.events.borrow_mut().hook = Some(h),
+        Ok(h) => {
+            let mut ui = native_ctx.input.events.borrow_mut();
+            ui.hook = Some(h);
+            ui.snapshot_modifiers = true;
+        }
         Err(e) => log!("keyboard hook not installed, system keys stay local: {e}"),
     }
 }
@@ -495,14 +502,23 @@ fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: b
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
-    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
+    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() || !active() {
+        native_ctx.input.events.borrow_mut().snapshot_modifiers = true;
         return false;
     }
     let hook_test = win.state.get().is_some_and(|s| s.hook_test);
-    if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, win.input.inject_loop_guard.load(Ordering::Relaxed), hook_test)
-        || !active()
-    {
+    if should_skip_hook_event(kb.flags.0, kb.dwExtraInfo, win.input.inject_loop_guard.load(Ordering::Relaxed), hook_test) {
         return false;
+    }
+    if native_ctx.input.events.borrow().snapshot_modifiers {
+        // WH_KEYBOARD_LL runs before Windows updates the current event's async
+        // state. Snapshot before routing it; never guess sides from aggregate Ctrl/Alt.
+        let modifiers = [(VK_LCONTROL, 0x1D), (VK_RCONTROL, 0xE01D), (VK_LMENU, 0x38), (VK_RMENU, 0xE038),
+            (VK_LSHIFT, 0x2A), (VK_RSHIFT, 0x36), (VK_LWIN, 0xE05B), (VK_RWIN, 0xE05C)];
+        let held: Vec<_> = modifiers.into_iter().filter(|(vk, _)| async_down(*vk)).map(|(_, scan)| scan).collect();
+        let mut ui = native_ctx.input.events.borrow_mut();
+        ui.router.begin_windows_capture(held);
+        ui.snapshot_modifiers = false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
     if kb.vkCode == u32::from(VK_PACKET.0) {
@@ -531,7 +547,9 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     if !super::boss_available() {
         bindings = bindings.with(Action::Boss, None).unwrap_or(bindings);
     }
-    let route = native_ctx.input.events.borrow_mut().router.route(kb.vkCode, scan, down, local, bindings);
+    let injected = kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0;
+    let (route, pass_local) = native_ctx.input.events.borrow_mut().router
+        .windows_hook_route(kb.vkCode, scan, down, injected, local, bindings);
     if hook_test {
         log!(
             "hook: vk {:#04x} scan {scan:#06x} {} -> {route:?}",
@@ -545,7 +563,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             send(Msg::Key { scan, down });
             // Our own keyboard must see the lock toggle too, or refocusing would undo it.
             // The hook still forwards it here, in order before the next keypad key.
-            !(lock_keys_enabled()
+            !pass_local && !(lock_keys_enabled()
                 && [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL].iter().any(|k| u32::from(k.0) == kb.vkCode))
         }
         Route::Drop => true,
@@ -736,8 +754,12 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if scan == 0 {
         return true;
     }
-    send(Msg::Key { scan, down: pressed });
-    true
+    if native_ctx.input.events.borrow_mut().router.windows_window_key(scan, pressed, repeated) {
+        send(Msg::Key { scan, down: pressed });
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn run_shortcut(action: Action) {
@@ -916,7 +938,7 @@ mod tests {
             let inside = LPARAM(300 << 16 | 400);
             let client_point = super::event_point(inside);
             assert_eq!(super::to_stream(pic, client_point), None, "no frame yet");
-            let layout = crate::view_scale::layout_for(pic, (1600, 900), (800, 600), true);
+            let layout = crate::view_scale::layout_for(pic, (1600, 900), (800, 600));
             crate::view_scale::published(pic, layout);
             assert!(super::to_stream(pic, client_point).is_some());
             assert_eq!(super::to_stream(pic, super::POINT { x: 400, y: 10 }), None, "top bar");
@@ -959,19 +981,17 @@ mod tests {
     }
 
     #[test]
-    fn integer_replicas_hit_the_same_decoded_pixel_on_windows() {
+    fn native_pixel_hits_the_correct_offset_desktop_on_windows() {
         use super::{POINT, map_point};
-        let r = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let r = RECT { left: 960, top: 540, right: 2880, bottom: 1620 };
         let host = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
         for (target_x, target_y) in [(0, 0), (1, 1), (320, 321), (1919, 1079)] {
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let p = POINT { x: target_x * 2 + dx, y: target_y * 2 + dy };
-                let (x, y) = map_point(p, r, Some((1920, 1080))).unwrap();
-                assert_eq!(
-                    crate::inject::stream_to_desktop(&host, x, y),
-                    (host.left + target_x, host.top + target_y),
-                );
-            }
+            let p = POINT { x: r.left + target_x, y: r.top + target_y };
+            let (x, y) = map_point(p, r, Some((1920, 1080))).unwrap();
+            assert_eq!(
+                crate::inject::stream_to_desktop(&host, x, y),
+                (host.left + target_x, host.top + target_y),
+            );
         }
     }
 

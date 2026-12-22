@@ -121,6 +121,9 @@ pub enum Route {
 #[derive(Default)]
 pub struct KeyRouter {
     remote: HashSet<u16>,
+    /// Physical modifiers whose initial down Windows already received before capture.
+    #[cfg(windows)]
+    local_modifiers: HashSet<u16>,
     shortcuts_down: HashSet<u16>,
     /// Only fresh AppKit presses forwarded while Command was held.
     #[cfg(target_os = "macos")]
@@ -190,6 +193,42 @@ impl KeyRouter {
             if self.remote.remove(&scan) {
                 send_up(scan);
             }
+        }
+    }
+
+    /// Snapshot only the eight side-specific modifiers, before handling the
+    /// first active low-level event of each capture (including popup return).
+    #[cfg(windows)]
+    pub fn begin_windows_capture(&mut self, local: impl IntoIterator<Item = u16>) {
+        self.local_modifiers.clear();
+        self.local_modifiers.extend(local);
+    }
+
+    /// The second result means Windows must also see this event. Ordinarily
+    /// a press is either local or remote; a key sent by the no-hook fallback
+    /// was also seen by Windows, so its up must reach both.
+    #[cfg(windows)]
+    pub fn windows_hook_route(&mut self, vk: u32, scan: u16, down: bool, injected: bool, local: Mods, keys: Hotkeys) -> (Route, bool) {
+        let pass_local = self.local_modifiers.contains(&scan);
+        if pass_local {
+            if !down && !injected {
+                self.local_modifiers.remove(&scan);
+            }
+            if !self.remote.contains(&scan) {
+                return (Route::Local, true);
+            }
+        }
+        (self.route(vk, scan, down, local, keys), pass_local)
+    }
+
+    /// Ordinary window messages have a previous-state bit. Never acquire an
+    /// already-held key on a repeat, or forward an up without its own down.
+    #[cfg(windows)]
+    pub fn windows_window_key(&mut self, scan: u16, down: bool, repeat: bool) -> bool {
+        if down {
+            if repeat { self.remote.contains(&scan) } else { self.remote.insert(scan); true }
+        } else {
+            self.remote.remove(&scan)
         }
     }
 
@@ -431,6 +470,56 @@ mod tests {
         assert_eq!(route(&mut r, 0x5B, 0xE05B, false, NONE), Route::Remote { scan: 0xE05B, down: false });
         // The local system saw this one go down, so it gets the release.
         assert_eq!(route(&mut r, 0x41, 0x1E, false, NONE), Route::Local);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pre_capture_modifiers_keep_local_repeats_and_up() {
+        let sides = [(0xA2, 0x1D), (0xA3, 0xE01D), (0xA4, 0x38), (0xA5, 0xE038),
+            (0xA0, 0x2A), (0xA1, 0x36), (0x5B, 0xE05B), (0x5C, 0xE05C)];
+        for (vk, scan) in sides {
+            let mut r = KeyRouter::default();
+            r.begin_windows_capture([scan]);
+            for (down, injected) in [(true, false), (false, true), (true, false), (false, false)] {
+                assert_eq!(r.windows_hook_route(vk, scan, down, injected, NONE, Hotkeys::default()), (Route::Local, true));
+            }
+            assert!(r.drain_remote().is_empty());
+            assert_eq!(r.windows_hook_route(vk, scan, true, false, NONE, Hotkeys::default()),
+                (Route::Remote { scan, down: true }, false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_left_ctrl_does_not_own_right_ctrl_or_survive_a_new_capture() {
+        let mut r = KeyRouter::default();
+        r.begin_windows_capture([0x1D]);
+        let event = |r: &mut KeyRouter, scan, down| r.windows_hook_route(
+            if scan == 0x1D { 0xA2 } else { 0xA3 }, scan, down, false, Mods { ctrl: true, ..NONE }, Hotkeys::default());
+        assert_eq!(event(&mut r, 0x1D, true), (Route::Local, true));
+        assert_eq!(event(&mut r, 0xE01D, true), (Route::Remote { scan: 0xE01D, down: true }, false));
+        assert_eq!(event(&mut r, 0xE01D, true), (Route::Remote { scan: 0xE01D, down: true }, false));
+        // Focus loss only releases the side forwarded by this viewer.
+        assert_eq!(r.drain_remote(), [0xE01D]);
+        assert!(r.drain_remote().is_empty());
+        r.begin_windows_capture([]); // left Ctrl released while viewer was in background
+        assert_eq!(event(&mut r, 0x1D, true), (Route::Remote { scan: 0x1D, down: true }, false));
+        assert_eq!(event(&mut r, 0x1D, false), (Route::Remote { scan: 0x1D, down: false }, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hook_fallback_rejects_orphan_repeat_and_pairs_handoff_up() {
+        let mut r = KeyRouter::default();
+        let scan = 0x1D;
+        assert!(!r.windows_window_key(scan, true, true));
+        assert!(!r.windows_window_key(scan, false, false));
+        assert!(r.windows_window_key(scan, true, false));
+        assert!(r.windows_window_key(scan, true, true));
+        r.begin_windows_capture([scan]); // fallback forwarded the down; Windows also saw it
+        assert_eq!(r.windows_hook_route(0xA2, scan, false, false, NONE, Hotkeys::default()),
+            (Route::Remote { scan, down: false }, true));
+        assert!(r.drain_remote().is_empty());
     }
 
     #[test]

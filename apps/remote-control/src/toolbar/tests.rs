@@ -37,7 +37,7 @@ fn local_view_modes_are_separate_from_resolution_and_disabled_before_the_first_f
         let first_res = menu.chips.iter().find(|(chip, _, _)| matches!(chip, Chip::Res(_))).unwrap();
         assert_eq!(
             modes.iter().map(|(mode, _, _)| *mode).collect::<Vec<_>>(),
-            [ViewMode::Fit, ViewMode::Native, ViewMode::Integer],
+            [ViewMode::Fit, ViewMode::Native],
         );
         assert!(modes.iter().all(|(_, _, r)| r.top == modes[0].2.top && r.bottom <= first_res.2.top));
         assert!(modes.windows(2).all(|pair| pair[1].2.left - pair[0].2.right == px(6)));
@@ -49,7 +49,7 @@ fn local_view_modes_are_separate_from_resolution_and_disabled_before_the_first_f
             assert_eq!(r.bottom - r.top, first_res.2.bottom - first_res.2.top);
         }
         assert_eq!(menu.chips.len(), old.chips.len() + modes.len());
-        for ((chip, text, r), (old_chip, old_text, old_r)) in menu.chips.iter().skip(3).zip(&old.chips) {
+        for ((chip, text, r), (old_chip, old_text, old_r)) in menu.chips.iter().skip(modes.len()).zip(&old.chips) {
             assert_eq!((chip, text), (old_chip, old_text));
             assert_eq!(r.top - old_r.top, px(MENU_ROW));
             assert_eq!(r.right - r.left, old_r.right - old_r.left);
@@ -72,7 +72,7 @@ fn local_view_modes_are_separate_from_resolution_and_disabled_before_the_first_f
     let font = canvas.font(13, false);
     let (hits, _) = paint_menu(&canvas, &menu, POINT::default(), &|v| v, font, &st, &PAL_DARK);
     assert!(hits.iter().any(|(chip, _)| *chip == Chip::View(ViewMode::Fit)));
-    assert!(!hits.iter().any(|(chip, _)| matches!(chip, Chip::View(ViewMode::Native | ViewMode::Integer))));
+    assert!(!hits.iter().any(|(chip, _)| matches!(chip, Chip::View(ViewMode::Native))));
     assert!(hits.iter().any(|(chip, _)| matches!(chip, Chip::Res(_))));
 }
 

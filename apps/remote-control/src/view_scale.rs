@@ -13,7 +13,6 @@ pub(crate) enum ViewMode {
     #[default]
     Fit,
     Native,
-    Integer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,25 +22,23 @@ pub(crate) struct Layout {
     pub(crate) client: Size,
     pub(crate) mode: ViewMode,
     pub(crate) requested: ViewMode,
-    integer_supported: bool,
 }
 
 impl Layout {
-    fn new(stream: Size, client: Size, requested: ViewMode, integer_supported: bool) -> Self {
-        let whole = if stream.0 > 0 && stream.1 > 0 {
-            (client.0 / stream.0).min(client.1 / stream.1)
-        } else { 0 };
-        let (mode, factor) = match requested {
-            ViewMode::Native if whole >= 1 => (ViewMode::Native, 1),
-            ViewMode::Integer if whole >= 1 && integer_supported => (ViewMode::Integer, whole),
-            _ => (ViewMode::Fit, 0),
+    fn native_fits(stream: Size, client: Size) -> bool {
+        stream.0 != 0 && stream.1 != 0 && stream.0 <= client.0 && stream.1 <= client.1
+    }
+
+    fn new(stream: Size, client: Size, requested: ViewMode) -> Self {
+        let mode = if requested == ViewMode::Native && Self::native_fits(stream, client) {
+            ViewMode::Native
+        } else {
+            ViewMode::Fit
         };
         let rect = if stream.0 == 0 || stream.1 == 0 || client.0 == 0 || client.1 == 0 {
             RECT::default()
-        } else if factor > 0 {
-            // Each product fits the corresponding physical client dimension by construction.
-            let w = stream.0 * factor;
-            let h = stream.1 * factor;
+        } else if mode == ViewMode::Native {
+            let (w, h) = stream;
             let x = (client.0 - w) / 2;
             let y = (client.1 - h) / 2;
             RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
@@ -52,13 +49,11 @@ impl Layout {
             r.bottom = r.bottom.max(r.top + 1);
             r
         };
-        Self { rect, stream, client, mode, requested, integer_supported }
+        Self { rect, stream, client, mode, requested }
     }
 
-    fn menu(self) -> (ViewMode, bool, bool) {
-        let fits = self.stream.0 != 0 && self.stream.1 != 0
-            && self.stream.0 <= self.client.0 && self.stream.1 <= self.client.1;
-        (self.mode, fits, fits && self.integer_supported)
+    fn menu(self) -> (ViewMode, bool) {
+        (self.mode, Self::native_fits(self.stream, self.client))
     }
 }
 
@@ -69,18 +64,14 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn menu(&self, client: Size) -> (ViewMode, bool, bool) {
+    fn menu(&self, client: Size) -> (ViewMode, bool) {
         self.displayed.filter(|f| f.client == client).map(Layout::menu)
-            .unwrap_or((ViewMode::Fit, false, false))
+            .unwrap_or((ViewMode::Fit, false))
     }
 
     fn request(&mut self, client: Size, wanted: ViewMode) -> bool {
-        let (_, native, integer) = self.menu(client);
-        if self.wanted == wanted || !match wanted {
-            ViewMode::Fit => true,
-            ViewMode::Native => native,
-            ViewMode::Integer => integer,
-        } {
+        let (_, native_enabled) = self.menu(client);
+        if self.wanted == wanted || (wanted == ViewMode::Native && !native_enabled) {
             return false;
         }
         self.wanted = wanted;
@@ -109,9 +100,9 @@ fn picture_size() -> Size {
     (r.right.max(0) as u32, r.bottom.max(0) as u32)
 }
 
-pub(crate) fn menu_state(hwnd: HWND) -> (ViewMode, bool, bool) {
-    let Some(win) = context(hwnd) else { return (ViewMode::Fit, false, false) };
-    if crate::window::no_display() { return (ViewMode::Fit, false, false); }
+pub(crate) fn menu_state(hwnd: HWND) -> (ViewMode, bool) {
+    let Some(win) = context(hwnd) else { return (ViewMode::Fit, false) };
+    if crate::window::no_display() { return (ViewMode::Fit, false); }
     let size = picture_size();
     win.view_scale.lock().unwrap().menu(size)
 }
@@ -125,9 +116,9 @@ pub(crate) fn request(hwnd: HWND, mode: ViewMode) -> bool {
     changed
 }
 
-pub(crate) fn layout_for(hwnd: HWND, stream: Size, client: Size, integer_supported: bool) -> Layout {
+pub(crate) fn layout_for(hwnd: HWND, stream: Size, client: Size) -> Layout {
     let choice = context(hwnd).map(|win| win.view_scale.lock().unwrap().wanted).unwrap_or_default();
-    Layout::new(stream, client, choice, integer_supported)
+    Layout::new(stream, client, choice)
 }
 
 pub(crate) fn published(hwnd: HWND, layout: Layout) {
@@ -160,7 +151,7 @@ pub(crate) fn needs_redraw(hwnd: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ViewMode::{Fit, Integer, Native};
+    use ViewMode::{Fit, Native};
 
     fn bounds(layout: Layout) -> (i32, i32, i32, i32) {
         let r = layout.rect;
@@ -169,70 +160,56 @@ mod tests {
 
     #[test]
     fn local_scaling_4k_viewer_with_1080p_peer_uses_physical_sizes_and_exact_pixels() {
-        let compose = |mode| Layout::new((1920, 1080), (3840, 2160), mode, true);
-        assert_eq!(bounds(compose(Fit)), (0, 0, 3840, 2160));
-        assert_eq!(bounds(compose(Native)), (960, 540, 2880, 1620));
-        assert_eq!(bounds(compose(Integer)), (0, 0, 3840, 2160));
-        assert_eq!(compose(Integer).mode, Integer);
-        assert_eq!(compose(Fit).mode, Fit); // same rectangle but different filter
+        let compose = |mode| Layout::new((1920, 1080), (3840, 2160), mode);
+        assert_eq!((bounds(compose(Fit)), compose(Fit).mode), ((0, 0, 3840, 2160), Fit));
+        assert_eq!((bounds(compose(Native)), compose(Native).mode), ((960, 540, 2880, 1620), Native));
     }
 
     #[test]
-    fn local_scaling_1440p_and_odd_dimensions_center_the_largest_whole_factor() {
+    fn local_scaling_native_centers_exact_pixels_and_fit_keeps_aspect_ratio() {
         let src = (1920, 1080);
-        assert_eq!(bounds(Layout::new(src, (2560, 1440), Integer, true)), (320, 180, 2240, 1260));
-        assert_eq!(bounds(Layout::new(src, (3841, 2161), Integer, true)), (0, 0, 3840, 2160));
-        assert_eq!(bounds(Layout::new(src, (3840, 2131), Integer, true)), (960, 525, 2880, 1605));
-        assert_eq!(bounds(Layout::new((801, 599), (3457, 2161), Integer, true)), (527, 182, 2930, 1979));
-        assert_eq!(bounds(Layout::new((3840, 2160), (1000, 1000), Fit, true)), (0, 218, 1000, 781));
+        assert_eq!(bounds(Layout::new(src, (2560, 1440), Native)), (320, 180, 2240, 1260));
+        assert_eq!(bounds(Layout::new(src, (3841, 2161), Native)), (960, 540, 2880, 1620));
+        assert_eq!(bounds(Layout::new(src, (3840, 2131), Native)), (960, 525, 2880, 1605));
+        assert_eq!(bounds(Layout::new((3840, 2160), (1000, 1000), Fit)), (0, 218, 1000, 781));
     }
 
     #[test]
-    fn local_scaling_reverse_link_and_vp_never_misrepresent_pixel_modes() {
-        for choice in [Native, Integer] {
-            let layout = Layout::new((3840, 2160), (1920, 1080), choice, true);
-            assert_eq!(layout.menu(), (Fit, false, false));
-            assert_eq!(bounds(layout), (0, 0, 1920, 1080));
+    fn local_scaling_smaller_or_empty_window_never_misrepresents_native_pixels() {
+        let layout = Layout::new((3840, 2160), (1920, 1080), Native);
+        assert_eq!((layout.menu(), bounds(layout)), ((Fit, false), (0, 0, 1920, 1080)));
+        for (stream, client) in [((0, 0), (0, 0)), ((0, 3), (10, 10)), ((10, 10), (20, 0))] {
+            let zero = Layout::new(stream, client, Native);
+            assert_eq!((zero.menu(), bounds(zero)), ((Fit, false), (0, 0, 0, 0)));
         }
-        let sw = Layout::new((1600, 900), (3840, 2160), Integer, true);
-        let vp = Layout::new(sw.stream, sw.client, sw.requested, false);
-        assert_eq!((sw.mode, bounds(sw)), (Integer, (320, 180, 3520, 1980)));
-        assert_eq!((vp.menu(), bounds(vp)), ((Fit, true, false), (0, 0, 3840, 2160)));
-        let one = Layout::new(sw.stream, sw.client, Native, false);
-        assert_eq!(one.menu(), (Native, true, false));
-        assert_eq!(bounds(one), (1120, 630, 2720, 1530));
-        let zero = Layout::new((0, 0), (0, 0), Integer, false);
-        assert_eq!((zero.menu(), bounds(zero)), ((Fit, false, false), (0, 0, 0, 0)));
     }
 
     #[test]
-    fn local_scaling_resize_race_and_capability_fallback_wait_for_actual_present() {
+    fn local_scaling_resize_and_stale_frames_wait_for_actual_present() {
         let mut s = State::default();
         let src = (1920, 1080);
         let big = (3840, 2160);
         let small = (1200, 800);
-        let frame = |client, mode, gpu| Layout::new(src, client, mode, gpu);
-        assert_eq!(s.menu(big), (Fit, false, false));
+        let frame = |client, mode| Layout::new(src, client, mode);
+        assert_eq!(s.menu(big), (Fit, false));
         assert!(!s.request(big, Native));
-        s.displayed = Some(frame(big, Fit, true));
+        s.displayed = Some(frame(big, Fit));
         assert!(s.request(big, Native));
+        s.displayed = Some(frame(big, Fit)); // stale in-flight frame reached Present
         assert!(s.current(big).is_none() && s.needs_redraw());
-        assert!(s.request(big, Integer));
-        s.displayed = Some(frame(big, Native, true)); // old in-flight frame actually reached Present
-        assert!(s.current(big).is_none() && s.needs_redraw());
-        s.displayed = Some(frame(big, Integer, true));
-        assert_eq!(s.current(big).unwrap().mode, Integer);
+        s.displayed = Some(frame(big, Native));
+        assert_eq!(s.current(big).unwrap().mode, Native);
         assert!(!s.needs_redraw());
-        assert_eq!(s.menu(small), (Fit, false, false)); // before first present at new window size
-        assert!(s.current(small).is_none() && !s.request(small, Native));
-        s.displayed = Some(frame(small, Integer, true));
+        assert_eq!(s.menu(small), (Fit, false)); // awaiting the first present at the new size
+        assert!(s.current(small).is_none());
+        s.displayed = Some(frame(small, Native));
         assert_eq!(s.current(small).unwrap().mode, Fit);
         assert!(!s.needs_redraw()); // no rerender loop for persistent fallback
-        s.displayed = Some(frame(big, Integer, false));
-        assert_eq!(s.menu(big), (Fit, true, false));
-        assert!(!s.request(big, Integer));
-        assert!(s.request(big, Fit)); // explicitly abandon a latent preference
-        s.displayed = Some(frame(big, Fit, true));
+        s.displayed = Some(frame(big, Native));
+        assert_eq!(s.menu(big), (Native, true));
+        s.displayed = Some(frame(small, Native));
+        assert!(s.request(small, Fit)); // abandon latent 1:1 without waiting for another resize
+        s.displayed = Some(frame(big, Fit));
         assert_eq!(s.current(big).unwrap().mode, Fit);
     }
 }

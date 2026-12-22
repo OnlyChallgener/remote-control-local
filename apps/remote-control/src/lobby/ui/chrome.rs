@@ -1283,7 +1283,9 @@ impl App {
         let mut later = false;
         dev_reveal(ui, Id::new("card-update"), other, GAP, |ui| {
             if retired { return; }
-            let msg = if missing {
+            let msg = if cfg!(all(windows, rc_local_build)) && !missing {
+                tr("后台服务登记在另一目录。请从安装目录打开；仅迁移时才切换。", "This service belongs to another installation. Open the installed copy; switch only to migrate.")
+            } else if missing {
                 tr(
                     "后台服务原程序路径无效（可能已被重命名或移动），建议切换至此版本",
                     "The background service cannot find its original executable (renamed or moved) — switch to this one",

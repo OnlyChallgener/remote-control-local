@@ -631,9 +631,9 @@ mod tests {
         use super::RECT;
         let stream = (1920, 1080);
         let native = RECT { left: 960, top: 540, right: 2880, bottom: 1620 };
-        let integer = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let fit = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
         assert_eq!(viewer_cursor_target_size(32, 40, stream, native, Some(stream)), (32, 40));
-        assert_eq!(viewer_cursor_target_size(32, 40, stream, integer, Some(stream)), (64, 80));
+        assert_eq!(viewer_cursor_target_size(32, 40, stream, fit, Some(stream)), (64, 80));
     }
 
     #[test]

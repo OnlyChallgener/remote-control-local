@@ -901,10 +901,10 @@ mod instance_tests {
                 assert!(!unsafe { IsWindowVisible(hwnd()) }.as_bool());
                 let client = size(h.picture());
                 assert!(client.0 >= source.0 && client.1 >= source.1);
-                assert_eq!(menu_state(hwnd()), (Fit, false, false));
-                let layout = layout_for(h.picture(), source, client, true);
+                assert_eq!(menu_state(hwnd()), (Fit, false));
+                let layout = layout_for(h.picture(), source, client);
                 published(h.picture(), layout);
-                assert_eq!(menu_state(hwnd()), (Fit, true, true));
+                assert_eq!(menu_state(hwnd()), (Fit, true));
                 assert_eq!(current(h.picture(), client), Some(layout));
             });
         }
@@ -915,28 +915,28 @@ mod instance_tests {
             let initial = crate::quality::choice();
             while wire.try_recv().is_ok() {} // discard window startup events
             let state = menu_state(hwnd());
-            assert_eq!(state, (Fit, true, true));
+            assert_eq!(state, (Fit, true));
             assert!(request(hwnd(), Native));
             assert!(needs_redraw(a.picture()));
             assert!(current(a.picture(), size(a.picture())).is_none());
-            assert!(!request(b.picture(), Integer)); // an HWND from a different real viewer
-            let layout = layout_for(a.picture(), source, size(a.picture()), true);
+            assert!(!request(b.picture(), Fit)); // an HWND from a different real viewer
+            let layout = layout_for(a.picture(), source, size(a.picture()));
             assert_eq!(layout.mode, Native);
             published(a.picture(), layout);
             assert!(!needs_redraw(a.picture()));
-            assert_eq!(menu_state(hwnd()), (Native, true, true));
+            assert_eq!(menu_state(hwnd()), (Native, true));
             let after = crate::quality::choice();
             assert_eq!(initial, after);
             assert!(matches!(wire.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
             assert_eq!(barrier.load(Acquire), 1);
         });
-        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true, true)));
+        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true)));
         a.with(|| {
             unpublish(a.picture());
-            assert_eq!(menu_state(hwnd()), (Fit, false, false));
+            assert_eq!(menu_state(hwnd()), (Fit, false));
             assert!(current(a.picture(), size(a.picture())).is_none());
         });
-        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true, true)));
+        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true)));
     }
 
     #[test]

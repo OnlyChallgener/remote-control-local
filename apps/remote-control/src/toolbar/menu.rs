@@ -97,7 +97,6 @@ pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32,
                 vec![
                     (Chip::View(ViewMode::Fit), tr("适应屏幕", "Fit").into()),
                     (Chip::View(ViewMode::Native), tr("1:1 原始像素", "1:1 pixels").into()),
-                    (Chip::View(ViewMode::Integer), tr("整数缩放", "Integer scaling").into()),
                 ],
             ),
         );

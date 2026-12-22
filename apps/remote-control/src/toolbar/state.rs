@@ -352,10 +352,9 @@ pub(super) enum Chip {
 }
 
 impl Chip {
-    pub(super) fn enabled(self, (_, native, integer): (ViewMode, bool, bool)) -> bool {
+    pub(super) fn enabled(self, (_, native): (ViewMode, bool)) -> bool {
         match self {
             Chip::View(ViewMode::Native) => native,
-            Chip::View(ViewMode::Integer) => integer,
             _ => true,
         }
     }

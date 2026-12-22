@@ -11,7 +11,7 @@
 //! Colours as the host makes them (`nv12.rs`, `yuv444.rs`): BT.709, limited
 //! range, 4:2:0 chroma sited left. Scaling: exact at 1:1, Catmull-Rom when
 //! enlarging or shrinking mildly (> 0.70, e.g. maximized / 85% windows so text
-//! stays crisp), explicit pixel replication for integer zoom, and 2x2 or
+//! stays crisp), exact texel reads for native pixels, and 2x2 or
 //! 4x4 box supersampling when shrinking further (so
 //! fine text does not shimmer).
 
@@ -58,7 +58,7 @@ cbuffer consts : register(b0) {
     float2 inv_tex;  // 1 / the texture's size (it may be larger than the picture)
     float2 dst_off;  // top left of the picture in the back buffer
     float2 scale;    // picture pixels per back buffer pixel
-    float  mode;     // 0 exact or bilinear, 1 enlarge, 2 shrink 2x2, 3 shrink 4x4, 4 pixel replication
+    float  mode;     // 0 exact or bilinear, 1 enlarge, 2 shrink 2x2, 3 shrink 4x4, 4 native texel
     float3 pad;
 };
 
@@ -125,17 +125,17 @@ float3 ayuv_cr(float2 p) {
 
 float2 src_pos(float4 pos) { return (pos.xy - dst_off) * scale; }
 
-// D3D supplies a half-pixel SV_Position. At integer zoom, all pixels in
-// one output block map to the same visible picture pixel, never padding.
-int2 replicated_pixel(float2 p) { return int2(clamp(floor(p), 0.0, src_px - 1.0)); }
+// D3D supplies a half-pixel SV_Position. Native view samples only the
+// visible source texel at that coordinate, never the allocation padding.
+int2 native_pixel(float2 p) { return int2(clamp(floor(p), 0.0, src_px - 1.0)); }
 
 float4 ps_nv12(float4 pos : SV_Position) : SV_Target {
     float2 p = src_pos(pos);
     float3 yuv;
     if (mode >= 3.5) {
-        int2 pixel = replicated_pixel(p);
+        int2 pixel = native_pixel(p);
         // Preserve the original NV12 chroma reconstruction, but do it at the
-        // selected luma centre for the whole output block. This remains 4:2:0.
+        // source luma centre. This remains 4:2:0.
         yuv = float3(t_y.Load(int4(pixel, 0, 0)), chroma(float2(pixel) + 0.5));
     } else if (mode < 0.5) {
         yuv = nv12(p);
@@ -156,7 +156,7 @@ float4 ps_ayuv(float4 pos : SV_Position) : SV_Target {
     float2 p = src_pos(pos);
     float3 yuv;
     if (mode >= 3.5) {
-        yuv = t_ayuv.Load(int4(replicated_pixel(p), 0, 0)).bgr;
+        yuv = t_ayuv.Load(int4(native_pixel(p), 0, 0)).bgr;
     } else if (mode < 0.5) {
         yuv = ayuv(p);
     } else if (mode < 1.5) {
@@ -229,8 +229,8 @@ const UNUSED_DRAWS: u64 = 64;
 /// How to sample: exact at 1:1, Catmull-Rom when enlarging or shrinking mildly
 /// (> 0.70, covering windowed/maximized scaling without box-blurring text),
 /// and 2x2 / 4x4 supersampling for stronger downscales to prevent shimmer.
-fn mode(ratio: f64, pixel_replication: bool) -> f32 {
-    if pixel_replication {
+fn mode(ratio: f64, native_pixels: bool) -> f32 {
+    if native_pixels {
         4.0
     } else if (ratio - 1.0).abs() < 0.002 {
         0.0
@@ -430,10 +430,10 @@ impl ToRgb {
         rtv: &ID3D11RenderTargetView,
         dest: RECT,
         rt_size: (u32, u32),
-        pixel_replication: bool,
+        native_pixels: bool,
     ) -> Result<()> {
         let needs_clear = dest.left > 0 || dest.top > 0 || dest.right < rt_size.0 as i32 || dest.bottom < rt_size.1 as i32;
-        self.draw_inner(gpu, pic, stream, rtv, dest, needs_clear, pixel_replication)
+        self.draw_inner(gpu, pic, stream, rtv, dest, needs_clear, native_pixels)
     }
 
     fn draw_inner(
@@ -444,7 +444,7 @@ impl ToRgb {
         rtv: &ID3D11RenderTargetView,
         dest: RECT,
         needs_clear: bool,
-        pixel_replication: bool,
+        native_pixels: bool,
     ) -> Result<()> {
         const NONE_SRVS: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
         let desc = &pic.desc;
@@ -455,7 +455,7 @@ impl ToRgb {
             inv_tex: [1.0 / desc.Width.max(1) as f32, 1.0 / desc.Height.max(1) as f32],
             dst_off: [dest.left as f32, dest.top as f32],
             scale: [sw / dw, sh / dh],
-            mode: mode((dw / sw).min(dh / sh) as f64, pixel_replication),
+            mode: mode((dw / sw).min(dh / sh) as f64, native_pixels),
             pad: [0.0; 3],
         };
         if self.last_video != Some(consts) {
@@ -613,22 +613,21 @@ impl ToRgb {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn explicit_integer_sampling_does_not_change_fit_at_the_same_size() {
-        for ratio in [1.0, 2.0, 3.0] {
-            assert_eq!(super::mode(ratio, true), 4.0);
-        }
+    fn native_pixel_sampling_does_not_change_fit_at_the_same_size() {
+        assert_eq!(super::mode(1.0, true), 4.0);
+        assert_eq!(super::mode(1.0, false), 0.0);
         assert_eq!(super::mode(2.0, false), 1.0);
     }
 
     #[test]
-    fn integer_sampling_shaders_compile_on_windows() {
+    fn native_pixel_shaders_compile_on_windows() {
         use super::{compile_hlsl, HLSL, s};
-        compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0")).expect("NV12 replication must compile");
-        compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0")).expect("AYUV replication must compile");
+        compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0")).expect("NV12 sampling must compile");
+        compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0")).expect("AYUV sampling must compile");
     }
 
     #[test]
-    fn warp_replicates_odd_visible_nv12_pixels_and_clears_margins() -> anyhow::Result<()> {
+    fn warp_centers_odd_visible_native_nv12_pixels_and_clears_margins() -> anyhow::Result<()> {
         use super::*;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
@@ -672,8 +671,8 @@ mod tests {
         let mut rtv = None;
         unsafe { gpu.device.CreateRenderTargetView(&image, None, Some(&mut rtv)) }?;
         let target = rtv.context("missing test RTV")?;
-        let read = |rgb: &mut ToRgb, dest: RECT, replication: bool| -> Result<[[u8; 4]; 64]> {
-            rgb.draw_target(&gpu, &pic, (3, 3), &target, dest, (8, 8), replication)?;
+        let read = |rgb: &mut ToRgb, dest: RECT, native_pixels: bool| -> Result<[[u8; 4]; 64]> {
+            rgb.draw_target(&gpu, &pic, (3, 3), &target, dest, (8, 8), native_pixels)?;
             let mut out = [[0u8; 4]; 64];
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
@@ -693,18 +692,17 @@ mod tests {
             }
             Ok(out)
         };
-        let native = read(&mut rgb, RECT { left: 0, top: 0, right: 3, bottom: 3 }, false)?;
-        let integer = read(&mut rgb, RECT { left: 1, top: 1, right: 7, bottom: 7 }, true)?;
-        assert_ne!(native[0], native[1], "the source should not be flat");
+        let baseline = read(&mut rgb, RECT { left: 0, top: 0, right: 3, bottom: 3 }, false)?;
+        let native = read(&mut rgb, RECT { left: 2, top: 2, right: 5, bottom: 5 }, true)?;
+        assert_ne!(baseline[0], baseline[1], "the source should not be flat");
         for y in 0..8 {
             for x in 0..8 {
-                let px = integer[y * 8 + x];
-                if (1..7).contains(&x) && (1..7).contains(&y) {
-                    let native_px = native[(y - 1) / 2 * 8 + (x - 1) / 2];
+                let px = native[y * 8 + x];
+                if (2..5).contains(&x) && (2..5).contains(&y) {
+                    let source = baseline[(y - 2) * 8 + (x - 2)];
                     for c in 0..4 {
-                        assert!(native_px[c].abs_diff(px[c]) <= 1, "replicated pixel mismatch at ({x}, {y})");
+                        assert!(source[c].abs_diff(px[c]) <= 1, "native pixel mismatch at ({x}, {y})");
                     }
-                    assert_eq!(px, integer[((y - 1) / 2 * 2 + 1) * 8 + ((x - 1) / 2 * 2 + 1)]);
                 } else {
                     assert_eq!(px, [0, 0, 0, 255], "margin not cleared at ({x}, {y})");
                 }

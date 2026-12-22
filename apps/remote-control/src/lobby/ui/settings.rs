@@ -578,7 +578,16 @@ impl App {
             if !mac {
                 let installed = b.service_installed();
                 let busy = b.busy();
-                let (title, desc) = match (installed, snap.service) {
+                #[cfg(all(windows, rc_local_build))]
+                let running = b.service_running();
+                #[cfg(not(all(windows, rc_local_build)))]
+                let running = snap.service;
+                let (title, desc) = match (installed, running) {
+                    _ if cfg!(all(windows, rc_local_build)) && other && !missing && !b.retired() => (
+                        if running { tr("运行中（另一安装目录）", "Running (other installation)") }
+                        else { tr("已安装（另一安装目录）", "Installed (other installation)") },
+                        tr("请从已安装目录打开。仅要迁移服务时才切换。", "Open the installed copy. Switch only to migrate the service."),
+                    ),
                     _ if b.retired() => (
                         tr("旧版大厅", "Previous lobby version"),
                         tr("请重新打开已安装的新版程序，不要从备份切换服务", "Reopen the installed app instead of using this backup"),

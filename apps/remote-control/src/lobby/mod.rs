@@ -3,6 +3,8 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+#[cfg(all(windows, rc_local_build))]
+mod local_service;
 #[cfg(windows)]
 pub(crate) use backend::ViewerSource;
 pub(crate) use backend::OutboundEndpoint;
@@ -288,7 +290,10 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     // tray's class. Closing the preview's window quits it.
     if !backend::PREVIEW {
         let (shown, quit) = (b.clone(), b.clone());
-        tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
+        #[cfg(windows)]
+        tray::spawn(&key, move || shown.set_visible(true), move |offline| quit.quit(offline));
+        #[cfg(not(windows))]
+        tray::spawn(&key, move || shown.set_visible(true), move || quit.quit(true));
     }
     {
         // Closing the window (or Windows ending the session) ends the

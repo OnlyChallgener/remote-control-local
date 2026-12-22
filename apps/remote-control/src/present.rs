@@ -388,13 +388,10 @@ impl Presenter {
             if !self.wait_ready(100) {
                 return Ok(None);
             }
-            let mut layout = view_scale::layout_for(self.hwnd, stream, self.size, true);
+            let layout = view_scale::layout_for(self.hwnd, stream, self.size);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let ayuv = pic.is_ayuv();
             if (ayuv && self.ayuv_uses_vp) || !self.shade(gpu, pic, stream, &back, layout, ayuv)? {
-                // Video processors do not promise nearest-neighbour enlargement.
-                // Keep native-size conversion available but use Fit for integer zoom.
-                layout = view_scale::layout_for(self.hwnd, stream, self.size, false);
                 let result = (|| {
                     if self.vp.as_ref().is_none_or(|v| v.input != stream) {
                         self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
@@ -442,7 +439,7 @@ impl Presenter {
                 return Ok(false);
             }
         };
-        if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, layout.rect, self.size, layout.mode != ViewMode::Fit) {
+        if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, layout.rect, self.size, layout.mode == ViewMode::Native) {
             if gpu.is_warp { return Err(e.context("WARP picture shader")); }
             if !crate::gpu::route_rejected(&e) { return Err(e); }
             crate::log!("picture shader: {e:#}; the video processor draws");

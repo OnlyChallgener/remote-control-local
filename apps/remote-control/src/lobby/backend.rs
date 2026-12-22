@@ -265,7 +265,7 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
     (tok_hex, code.encode())
 }
 
-fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
+pub(super) fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     let mut s = Snap { wake_display_on_connect: true, ..Snap::default() };
     let mut has_lang = false;
     let mut has_theme = false;
@@ -711,6 +711,8 @@ struct Sh {
     undoables: Mutex<Vec<(u64, Undoable)>>,
     /// Cached SCM status so UI frames never block on SCM RPCs.
     service_installed: AtomicBool,
+    #[cfg(all(windows, rc_local_build))]
+    service_running: AtomicBool,
     service_other: AtomicBool,
     service_missing: AtomicBool,
     retired: AtomicBool,
@@ -952,6 +954,9 @@ impl Sh {
         let answer = match local {
             Some(n) => n.request(line),
             None => {
+                #[cfg(all(windows, rc_local_build))]
+                let call = |req: &str| super::local_service::verified_call(req, node::request_timeout(req, Duration::from_secs(1)));
+                #[cfg(not(all(windows, rc_local_build)))]
                 let call = |req: &str| crate::pipe::call(node::PIPE, req, node::request_timeout(req, Duration::from_secs(1)));
                 if matches!(line, "batch-revoke" | "batch-code-reuse") {
                     node::Node::check_local_ipc_version(call)?;
@@ -1135,6 +1140,8 @@ impl Sh {
         let state = install::service_running();
         let installed = state.is_some();
         let running = state == Some(true);
+        #[cfg(all(windows, rc_local_build))]
+        if self.service_running.swap(running, Ordering::SeqCst) != running { self.changed(); }
         let svc_exe = installed.then(install::service_exe).flatten();
         let me = install::live_exe().ok();
         let other = match (&me, &svc_exe) {
@@ -1216,6 +1223,35 @@ impl Sh {
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
                 let running = self.refresh_service_cache() && !self.own_node;
+                #[cfg(all(windows, rc_local_build))]
+                if !self.own_node {
+                    use super::local_service::{self as svc, Plan};
+                    let hold = match svc::plan(svc::owner(), running) {
+                        Plan::Local | Plan::Attach => None,
+                        Plan::Foreign => Some(svc::path_hint()),
+                        Plan::Wait => Some(crate::i18n::tr("后台服务未就绪；未启动第二个节点。", "Waiting for the installed service. No second node was started.")),
+                        Plan::Unknown => Some(crate::i18n::tr("无法确认后台服务的路径。", "Cannot verify the background service path.")),
+                    };
+                    if let Some(hint) = hold {
+                        super::tray::set_local_service_connected(false);
+                        self.stop_local_handoff();
+                        // An earlier response must not repopulate the previous service's data.
+                        let mut current = self.snap.lock().unwrap();
+                        self.snap_gen.fetch_add(1, Ordering::SeqCst);
+                        *current = Arc::default();
+                        drop(current);
+                        generation = None;
+                        remote_failing = None;
+                        let mut trouble = self.trouble.lock().unwrap();
+                        if trouble.as_deref() != Some(hint) {
+                            *trouble = Some(hint.into());
+                            drop(trouble);
+                            self.changed();
+                        } else { drop(trouble); }
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                }
                 // A renamed lobby must not start a second node while the service restarts.
                 let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
                 let mode = match &*self.mode.lock().unwrap() {
@@ -1262,6 +1298,8 @@ impl Sh {
                         continue;
                     }
                     generation = Some(n);
+                    #[cfg(all(windows, rc_local_build))]
+                    super::tray::set_local_service_connected(s.service && matches!(*self.mode.lock().unwrap(), Mode::Remote(_)));
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
                     if text.lines().any(|line| line == "file-text")
@@ -1341,6 +1379,8 @@ impl Sh {
                 }
                 Err(e) => {
                     generation = None;
+                    #[cfg(all(windows, rc_local_build))]
+                    super::tray::set_local_service_connected(false);
                     let first = remote_failing.is_none();
                     remote_failing.get_or_insert_with(Instant::now);
                     if first {
@@ -1348,9 +1388,15 @@ impl Sh {
                     }
                     let is_remote = matches!(*self.mode.lock().unwrap(), Mode::Remote(_));
                     if is_remote {
-                        *self.trouble.lock().unwrap() = Some(
-                            crate::i18n::tr("正在连接后台服务…", "Connecting to background service…").into(),
-                        );
+                        let hint = crate::i18n::tr("正在连接后台服务…", "Connecting to background service…");
+                        #[cfg(all(windows, rc_local_build))]
+                        let hint = if super::local_service::incompatible_error(&e.to_string()) {
+                            let mut current = self.snap.lock().unwrap();
+                            self.snap_gen.fetch_add(1, Ordering::SeqCst);
+                            *current = Arc::default();
+                            super::local_service::version_hint()
+                        } else { hint };
+                        *self.trouble.lock().unwrap() = Some(hint.into());
                         self.changed();
                     }
                 }
@@ -1389,6 +1435,8 @@ impl Backend {
             job: Mutex::default(),
             undoables: Mutex::default(),
             service_installed: AtomicBool::new(false),
+            #[cfg(all(windows, rc_local_build))]
+            service_running: AtomicBool::new(false),
             service_other: AtomicBool::new(false),
             service_missing: AtomicBool::new(false),
             retired: AtomicBool::new(false),
@@ -1426,10 +1474,18 @@ impl Backend {
         if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
             start_hevc_probe(sh.hevc_caps.clone());
         }
-        if !own_node && service_up() {
+        #[cfg(all(windows, rc_local_build))]
+        let (can_attach, can_start_local) = match (own_node, super::local_service::owner()) {
+            (true, _) | (false, super::local_service::Owner::None) => (false, true),
+            (false, super::local_service::Owner::This) => (true, false),
+            _ => (false, false),
+        };
+        #[cfg(not(all(windows, rc_local_build)))]
+        let (can_attach, can_start_local) = (!own_node, true);
+        if can_attach && service_up() {
             log!("lobby: the service runs: talking to it");
             sh.start_remote();
-        } else {
+        } else if can_start_local {
             sh.start_local();
         }
         sh.refresh_service_cache();
@@ -1920,7 +1976,9 @@ impl Backend {
         if PREVIEW {
             return self.preview_only();
         }
-        *self.sh.busy.lock().unwrap() = Some(
+        let mut busy = self.sh.busy.lock().unwrap();
+        if busy.is_some() { return; }
+        *busy = Some(
             if install {
                 crate::i18n::tr(
                     "正在安装后台服务，请在系统授权弹窗中点击「是」",
@@ -1934,9 +1992,19 @@ impl Backend {
             }
             .into(),
         );
+        drop(busy);
         self.sh.changed();
         let sh = self.sh.clone();
         let _ = std::thread::Builder::new().name("service-setup".into()).spawn(move || {
+            #[cfg(all(windows, rc_local_build))]
+            if install && receipt.is_none() && !super::local_service::needs_install(super::local_service::owner(), || {
+                install::service_running() == Some(true)
+                    && super::local_service::verified_call("version", Duration::from_secs(1)).is_ok()
+            }) {
+                *sh.busy.lock().unwrap() = None;
+                sh.note(Tone::Info, crate::i18n::tr("已连接当前版本的后台服务，无需切换。", "The matching service is already running. No switch needed."));
+                return;
+            }
             if install {
                 // The service goes online with this computer's device key: this
                 // process must be offline first.
@@ -1978,6 +2046,9 @@ impl Backend {
     pub fn service_installed(&self) -> bool {
         self.sh.service_installed.load(Ordering::SeqCst)
     }
+
+    #[cfg(all(windows, rc_local_build))]
+    pub fn service_running(&self) -> bool { self.sh.service_running.load(Ordering::SeqCst) }
 
     pub fn service_other(&self) -> bool {
         self.sh.service_other.load(Ordering::SeqCst)
@@ -2147,11 +2218,14 @@ impl Backend {
     /// 退出 in the tray: offline until the lobby is opened again. The
     /// service stops too (it starts again with the lobby, or with Windows),
     /// so nothing runs the exe any more.
-    pub fn quit(&self) {
+    pub fn quit(&self, offline: bool) {
         self.flush_undoables();
         let remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
+        #[cfg(all(windows, rc_local_build))]
+        let remote = offline && remote && super::local_service::owner() == super::local_service::Owner::This
+            && super::local_service::verified_call("version", Duration::from_secs(1)).is_ok();
         self.goodbye(net::CLOSE_STOPPED);
-        if remote {
+        if offline && remote {
             *self.sh.busy.lock().unwrap() = Some(crate::i18n::tr("正在退出", "Quitting…").into());
             match install::stop_service_now() {
                 Ok(()) => log!("lobby: quit: the service stopped"),
@@ -2169,8 +2243,8 @@ impl Backend {
             // Ask the background service helper to close hosted sessions with
             // `CLOSE_HANDOFF` so viewers automatically reconnect once the
             // updated service comes back up.
-            if crate::pipe::call(node::PIPE, "prepare-update", Duration::from_secs(3)).is_err() {
-                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
+            if service_lifecycle_request("prepare-update", Duration::from_secs(3)).is_err() {
+                let _ = service_lifecycle_request(&format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
             }
         } else {
             self.sh.stop_local_handoff();
@@ -2184,7 +2258,7 @@ impl Backend {
         let node = match &*self.sh.mode.lock().unwrap() {
             Mode::Local(n, _) => Some(n.clone()),
             Mode::Remote(_) => {
-                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
+                let _ = service_lifecycle_request(&format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
                 None
             }
             Mode::Off => None,
@@ -2193,6 +2267,13 @@ impl Backend {
             self.sh.rt.block_on(n.goodbye(code));
         }
     }
+}
+
+fn service_lifecycle_request(cmd: &str, wait: Duration) -> Result<String> {
+    #[cfg(all(windows, rc_local_build))]
+    { super::local_service::verified_call(cmd, wait) }
+    #[cfg(not(all(windows, rc_local_build)))]
+    { crate::pipe::call(node::PIPE, cmd, wait) }
 }
 
 /// Whether the service runs, starting it first if it is installed but

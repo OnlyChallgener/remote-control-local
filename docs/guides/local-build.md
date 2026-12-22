@@ -34,3 +34,11 @@ Gradle local packaging checks that the bundled JNI is ARM64 and built for the sa
 ## What “check for updates” means
 
 The existing settings entry checks the official manifest when tapped. A local build shows the actual returned upstream version; only the upstream **release baseline** is used to determine whether it is newer. The local serial is never compared with the public versionCode. There is no offered payload or action for downloading, installing or elevating. The Windows CLI allows metadata via `update --check`; write requests, apply helpers, node-triggered and batch official updates are rejected. Local startup does not resume an old official update. Independent plugin updates are unchanged. An update check does not publish anything.
+
+## Windows: one installed service, one permanent executable
+
+Use one fixed installation directory. Start the lobby from the same path registered with Windows Service Control Manager; do not run the downloaded/staging copy as a second installation. Opening a different copy does not take over or stop the registered service. A matching service is reused without reinstall. A stopped service from the same path can be started on opening that installed lobby; a foreign service is left alone.
+
+The self-use lobby checks the responding service's release and local IPC version before it reads a snapshot or sends a change. A foreign or incompatible service is not used. A stale snapshot is discarded, not interpreted as valid settings. If the registered path or build needs changing, use the existing explicit **Use This Version** action from the intended permanent executable, or perform an explicit maintenance install. An adjacent deploy.toml is not consumed on ordinary launch when a service already exists; use the explicit deploy command for intentional reconfiguration.
+
+Closing the window still hides it. **Quit Lobby** exits the interface without changing the background service. To deliberately take this installation offline, use **Quit and Stop Background Service**. Only explicitly switching/updating the service may briefly interrupt hosted sessions. For a manual update, back up the executable separately and retain the existing identity, settings, and device list; never uninstall/delete the identity merely to change a binary.

@@ -600,6 +600,13 @@ pub struct AdjacentDeployOutcome {
 pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutcome> {
     let path = crate::install::live_exe().ok()?.with_file_name("deploy.toml");
     if !path.exists() { return None; }
+    #[cfg(all(windows, rc_local_build))]
+    if !matches!(crate::install::try_service_exe(), Ok(None)) {
+        // Launching a second copy must not silently pause/reconfigure an existing service
+        // (apply_config can stop it even when install_service=false). Keep the receipt.
+        log!("deploy.toml retained: service already installed or unknown; use the explicit deploy command");
+        return None;
+    }
     let run = || -> Result<AdjacentDeployOutcome> {
         let input = std::fs::read_to_string(&path)?;
         let cfg = parse_deploy_toml(&input)?;
