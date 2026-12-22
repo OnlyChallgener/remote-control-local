@@ -1,4 +1,4 @@
-name: Windows focused regression
+name: Windows A-B diagnostics
 on:
   push:
     branches: [codex/win-regression-55be833-*]
@@ -9,7 +9,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
-  RUST_BACKTRACE: '1'
+  RUST_BACKTRACE: '0'
 jobs:
   windows:
     runs-on: windows-latest
@@ -18,84 +18,133 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check snapshot and desktop
+      - name: Record isolated VM and prepare fixed trees
         run: |
-          git rev-parse HEAD
-          git ls-files --error-unmatch apps/remote-control/src/window/aspect.rs
-          Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution
+          git worktree add --detach "$env:RUNNER_TEMP/ab-A" 0153308c78d4e6eda87380d7eea7152d1b752b57
+          if ($LASTEXITCODE) { exit 1 }
+          git worktree add --detach "$env:RUNNER_TEMP/ab-B" 197422caba481c90c8943036e9f0c5e40a2e62fd
+          if ($LASTEXITCODE) { exit 1 }
+          Get-NetAdapter | Select-Object ifIndex, InterfaceDescription, Status | Format-List
+          Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object ifIndex,RouteMetric | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,CurrentHorizontalResolution,CurrentVerticalResolution | Format-List
           rustc -V
-      - name: Compile test harness
-        run: cargo test --locked -p remote-control --bin remote-control --no-run
-      - name: Display detection and privacy
+          @'
+          from pathlib import Path
+          import os
+          def patch(file,old,new):
+              p=Path('apps/remote-control/src/'+file+'.rs')
+              s=p.read_text(encoding='utf-8')
+              assert s.count(old)==1,(file,old)
+              p.write_text(s.replace(old,new),encoding='utf-8')
+          patch('node/devices','    let socks = ep.bound_sockets();','''    static ONCE: std::sync::Once = std::sync::Once::new();
+              ONCE.call_once(|| {
+                  for i in netdev::get_interfaces() {
+                      let label = discovery::interface_label(&i);
+                      eprintln!("AB-NIC index={} label={} up={} loop={} gateway={} virtual={} overlay={} usable_v4={:?}",
+                          i.index,label,i.is_up(),i.is_loopback(),i.gateway.is_some(),
+                          discovery::is_virtual_adapter_label(&label),discovery::is_overlay_or_tun_adapter(&label,i.if_type),
+                          i.ipv4.iter().map(|n| (n.addr().is_private(),discovery::usable_ipv4(n.addr()))).collect::<Vec<_>>());
+                  }
+                  for label in ["Red Hat VirtIO Ethernet Adapter","Intel(R) PRO/1000 MT Network Connection","Microsoft Hyper-V Network Adapter","VMware VMXNET3 Ethernet Adapter","vEthernet (Default Switch)"] {
+                      eprintln!("AB-LABEL {} filtered={}",label,discovery::is_virtual_adapter_label(label));
+                  }
+              });
+              let socks = ep.bound_sockets();''')
+          patch('node/devices','        if discovery::is_virtual_adapter_label(&label) {','''        let allow = std::env::var_os("AB_GATEWAY_ONLY").is_some()
+                      && i.gateway.is_some() && i.ipv4.iter().any(|n| n.addr().is_private() && discovery::usable_ipv4(n.addr()));
+                  if discovery::is_virtual_adapter_label(&label) && !allow {''')
+          patch('node/handoff_tests','    // Public-only peer: fresh LAN is first, Overlay & IPv6 are kept, and all','''    eprintln!("AB-ROUTE lan={:?} overlay={:?} v6={:?} merged={:?}",
+                  rc_net::select::egress_kind(lan),rc_net::select::egress_kind(overlay),rc_net::select::egress_kind(v6),
+                  rc_net::net::merge_live_addrs(None,Some(lan),&[overlay,v6]));
+              if std::env::var_os("AB_PHYSICAL_FIXTURE").is_some() {
+                  rc_net::select::set_egress_classifier(|_| rc_net::select::EgressKind::PhysicalOnLink);
+                  eprintln!("AB-ROUTE fixture merged={:?}",rc_net::net::merge_live_addrs(None,Some(lan),&[overlay,v6]));
+              }
+              // Public-only peer: fresh LAN is first, Overlay & IPv6 are kept, and all''')
+          patch('node/handoff_tests','    let old = direct(&c, hid).unwrap();','''    eprintln!("AB-COLD initial direct and both saved routes confirmed");
+              let old = direct(&c, hid).unwrap();''')
+          patch('pipeline','        if Gpu::fallback_hardware_adapters(gpu.target_luid).is_empty() {','''        for adapter in Gpu::fallback_hardware_adapters(gpu.target_luid) {
+                      let d = unsafe { adapter.GetDesc1()? };
+                      eprintln!("AB-DXGI name={} vendor={} device={} flags={} vram={}",String::from_utf16_lossy(&d.Description).trim_matches(char::from(0)),d.VendorId,d.DeviceId,d.Flags,d.DedicatedVideoMemory);
+                  }
+                  if Gpu::fallback_hardware_adapters(gpu.target_luid).is_empty() {''')
+          '@ | Set-Content "$env:RUNNER_TEMP/probe.py" -Encoding utf8
+          @'
+          import sys, os, subprocess as sp, json, time, re, pathlib
+          side, mode=sys.argv[1:]
+          tests=["node::handoff_tests::dial_preserves_other_buckets_and_falls_back_to_all_public_relays","node::handoff_tests::paste_after_pending_forgotten_succeeds_first_try","node::handoff_tests::remembered_host_cold_restart_new_port_reconnects_without_new_code","node::live::a_forgotten_stranger_drops_the_card","node::live::a_new_endpoint_keeps_the_cards","node::live::a_stranger_that_goes_away_drops_the_card","node::live::both_asking_remember_each_other","node::live::deleting_a_stranger_deletes_on_both_sides","node::live::deleting_over_the_other_sides_connection","node::live::one_way_reach_shows_on_both_sides","node::live::remembering_asks_the_other_side","node::live::remembering_over_the_other_sides_connection","pipeline::tests::cross_adapter_first_picture_and_rejected_target_fall_back_to_software"]
+          os.chdir(os.environ['RUNNER_TEMP']+'/ab-'+side)
+          def run(*cmd):
+              return sp.check_output(cmd,text=True).strip()
+          print('AB-SOURCE',side,mode,run('git','rev-parse','HEAD'),os.environ['RUNNER_NAME'])
+          if mode=='original':
+              assert not run('git','status','--porcelain')
+              if side=='B':
+                  sp.check_call(['git','update-index','--force-remove','.github/workflows/private-regression.yml'])
+              tree=run('git','write-tree')
+              print('AB-TREE',tree)
+              assert tree=={'A':'9154e88c868d417eb150d43b5c6ab828faeb27cc','B':'90bf5d264084aab7fc964139cfb7f9a21c437547'}[side]
+          else:
+              exec(pathlib.Path(os.environ['RUNNER_TEMP'],'probe.py').read_text(encoding='utf-8-sig'))
+              print(run('git','diff','--stat'))
+              assert set(run('git','diff','--name-only').splitlines())=={'apps/remote-control/src/'+f+'.rs' for f in ('node/devices','node/handoff_tests','pipeline')}
+          p=sp.run(['cargo','test','--locked','-p','remote-control','--bin','remote-control','--no-run','--message-format=json'],stdout=sp.PIPE,encoding='utf8')
+          exe=None
+          for line in p.stdout.splitlines():
+              obj=json.loads(line)
+              if obj.get('executable'):exe=obj['executable']
+              if obj.get('message',{}).get('level')=='error':print(obj['message']['rendered'])
+          p.check_returncode()
+          assert exe
+          def case(name,variant,**flags):
+              start=time.monotonic()
+              try:
+                  child=sp.run([exe,'--exact',name,'--nocapture','--test-threads=1'],env=dict(os.environ,**flags),stdout=sp.PIPE,stderr=sp.STDOUT,encoding='utf-8',errors='replace',timeout=100)
+              except sp.TimeoutExpired:
+                  print('AB-TIMEOUT',side,variant,name)
+                  return False
+              s=child.stdout
+              ok=child.returncode==0 and '1 passed' in s
+              assert 'running 1 test' in s,name
+              print('AB-RESULT',side,variant,name,'PASS' if ok else 'FAIL',round(time.monotonic()-start,2),'zero=',s.count('0 addresses, Nowhere'))
+              lines=s.splitlines()
+              for i,l in enumerate(lines):
+                  if re.search('AB-|adapter failed|fallback encoder|D3D11 video|hardware encoder|^Error:|remembered host reconnected|SKIP |panicked at|test result:',l):
+                      print(l[:400])
+                      if 'panicked at' in l:print(lines[i+1][:350])
+              return ok
+          if mode=='original':
+              results=[case(t,mode) for t in tests]
+              print('AB-SUMMARY',side,len(results),sum(results))
+              if not all(results):sys.exit(1)
+          else:
+              case(tests[0],'route')
+              case(tests[0],'physical',AB_PHYSICAL_FIXTURE='1')
+              case(tests[-1],'bridge')
+              case('pipeline::tests::warp_h264_four_corners_survive_size_change','warp')
+              case(tests[2],'cold-probe')
+              ok=case(tests[2],'gateway',AB_GATEWAY_ONLY='1')
+              if ok:
+                  for t in tests[1:-1]:
+                      if t!=tests[2]:case(t,'gateway',AB_GATEWAY_ONLY='1')
+              case(tests[2],'gateway-repeat',AB_GATEWAY_ONLY='1')
+          
+          '@ | Set-Content "$env:RUNNER_TEMP/run.py" -Encoding utf8
+      - name: A original
         if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 issue11_ absence_ no_display_ display_matrix_tests:: privacy::tests vdisplay::tests | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Key recovery and bitrate
+        timeout-minutes: 19
+        run: python -u "$env:RUNNER_TEMP/run.py" A original
+      - name: B original
         if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 video_rx::tests:: video_tx:: view::decode::tests:: delivered_rate_uses_actual_sample_duration | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Reconnect and handoff
+        timeout-minutes: 19
+        run: python -u "$env:RUNNER_TEMP/run.py" B original
+      - name: A diagnostic
         if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 reconnect_ reconnects_ takeover_ view::session::tests:: | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Window geometry and redraw
+        timeout-minutes: 19
+        run: python -u "$env:RUNNER_TEMP/run.py" A diagnostic
+      - name: B diagnostic
         if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 window::aspect::tests:: view_scale::tests:: window::tests:: torgb::tests:: fitted_picture fitted_pixel | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Modifier routing and service policy
-        if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 keys::tests:: service::tests:: local_service::tests:: ctrl_tx_stamps_only_input | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Repeated state changes
-        if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..10) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 reconnect_discards_queued reconnect_rejects_late_hint recovery_requires_exact_pending_key no_display_queue_rejects pre_capture_modifiers local_left_ctrl hook_fallback_rejects console_handoff_debounces absence_requires_continuous_probes | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Interactive input
-        if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored nested_send_input_reaches_viewer_without_self_loop | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Native window probes
-        if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored private_popout_native_wait_window_can_cancel native_windows_are_excluded_and_close_with_owner | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
-      - name: Live monitor probe
-        if: always() && !cancelled()
-        timeout-minutes: 6
-        run: |
-          foreach ($round in 1..1) {
-            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored live_primary_snapshot_opens_once_and_cannot_authorize_private_capture | Tee-Object -Variable result
-            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
-          }
+        timeout-minutes: 19
+        run: python -u "$env:RUNNER_TEMP/run.py" B diagnostic
