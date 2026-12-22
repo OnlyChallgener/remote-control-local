@@ -221,7 +221,14 @@ fn is_proxy_tun_interface(iface: &netdev::Interface) -> bool {
         "nebula",
         "headscale",
     ];
-    if VIRTUAL_LANS.iter().any(|k| label_lower.contains(k)) {
+    // A branded overlay may use an OS tunnel type. A bare "et_" prefix on
+    // an otherwise unknown tunnel is not enough to identify a virtual LAN.
+    let is_easytier_if = label_lower.contains("wintun")
+        && [Some(iface.name.as_str()), iface.friendly_name.as_deref()].into_iter().flatten()
+            .any(|s| s.to_ascii_lowercase().strip_prefix("et_").is_some_and(|id| {
+                (6..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }));
+    if is_easytier_if || VIRTUAL_LANS.iter().any(|k| label_lower.contains(k)) {
         return false;
     }
 
@@ -272,15 +279,22 @@ fn is_proxy_tun_interface(iface: &netdev::Interface) -> bool {
     if TUN_SUBSTRS.iter().any(|k| label_lower.contains(k)) {
         return true;
     }
-    let has_token = label_lower
+    // Preserve the OS classification even if a driver has a localized or
+    // generic label. VM guest Ethernet (e.g. Hyper-V, VMware, VirtIO) is
+    // Ethernet and is not excluded just because it is virtual hardware.
+    if matches!(iface.if_type, netdev::interface::types::InterfaceType::Tunnel
+        | netdev::interface::types::InterfaceType::ProprietaryVirtual) {
+        return true;
+    }
+    label_lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash"));
-    has_token
-        || matches!(
-            iface.if_type,
-            netdev::interface::types::InterfaceType::Tunnel
-                | netdev::interface::types::InterfaceType::ProprietaryVirtual
-        )
+        .any(|tok| {
+            matches!(tok, "tun" | "utun" | "meta" | "warp" | "mihomo" | "clash")
+                || tok
+                    .strip_prefix("utun")
+                    .or_else(|| tok.strip_prefix("tun"))
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Builds the machine's [`LocalAddresses`] from a raw `netdev` interface list.
@@ -427,6 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn unrecognized_tunnel_types_stay_out_but_guest_ethernet_is_allowed() {
+        use netdev::interface::types::InterfaceType::{Ethernet, ProprietaryVirtual, Tunnel};
+        let mut i = netdev::Interface::dummy();
+        i.name = "{12345678-1234-1234-1234-1234567890AB}".into();
+        i.flags = IFF_UP;
+        i.ipv4 = vec!["192.168.42.2/24".parse().unwrap()];
+        for kind in [Tunnel, ProprietaryVirtual] {
+            i.if_type = kind;
+            i.friendly_name = Some("Unrecognized".into());
+            assert!(local_addresses(std::slice::from_ref(&i)).regular.is_empty());
+            i.friendly_name = Some("et_office".into());
+            assert!(local_addresses(std::slice::from_ref(&i)).regular.is_empty());
+        }
+        i.if_type = Ethernet;
+        i.description = Some("Microsoft Hyper-V Network Adapter".into());
+        assert_eq!(local_addresses(&[i]).regular, ["192.168.42.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
     fn filters_proxy_tun_and_fake_ip_but_keeps_virtual_lan() {
         let mut phys = netdev::Interface::dummy();
         phys.name = "eth0".into();
@@ -453,10 +486,21 @@ mod tests {
         easytier.flags = IFF_UP;
         easytier.ipv4 = vec!["10.126.126.2/24".parse().unwrap()];
 
-        let ips = local_addresses(&[phys, clash, utun, easytier]).regular;
+        // Windows EasyTier Wintun adapter: name is a GUID, description is Wintun,
+        // friendly_name starts with `et_` (no "easytier" substring).
+        let mut win_easytier = netdev::Interface::dummy();
+        win_easytier.name = "{12345678-1234-1234-1234-1234567890AB}".into();
+        win_easytier.friendly_name = Some("et_1a2b3c4d".into());
+        win_easytier.description = Some("Wintun Userspace Tunnel".into());
+        win_easytier.if_type = netdev::interface::types::InterfaceType::ProprietaryVirtual;
+        win_easytier.flags = IFF_UP;
+        win_easytier.ipv4 = vec!["10.126.126.3/24".parse().unwrap()];
+
+        let ips = local_addresses(&[phys, clash, utun, easytier, win_easytier]).regular;
         assert_eq!(
             ips,
-            ["10.126.126.2", "192.168.1.10"].map(|ip| ip.parse::<IpAddr>().unwrap())
+            ["10.126.126.2", "10.126.126.3", "192.168.1.10"]
+                .map(|ip| ip.parse::<IpAddr>().unwrap())
         );
     }
 }

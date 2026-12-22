@@ -33,6 +33,7 @@ pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
 const BEHIND_MAX: u32 = 8;
+const EMPTY_KEY_RETRY: Duration = Duration::from_millis(500);
 
 pub struct Delivered {
     /// Generation stamped by the sender; keep it with the frame through decoder output.
@@ -49,13 +50,14 @@ enum Phase {
     #[default]
     Start,
     Waiting,
-    Decoding { frame: u32, received: Instant },
+    Decoding { frame: u32, received: Instant, retry_at: Option<Instant> },
     Playing { next: u32 },
 }
 
 #[derive(Default)]
 pub struct Reorder {
     epoch: u32,
+    empty_key_streak: u8,
     phase: Phase,
     pending: BTreeMap<u32, Delivered>,
     gap_since: Option<Instant>,
@@ -134,16 +136,28 @@ impl Reorder {
         if !header.key || !matches!((h.codec, header.hevc, header.yuv444), (0, false, false) | (1, true, false) | (2, true, true)) {
             return None;
         }
-        self.phase = Phase::Decoding { frame: h.frame, received: now };
+        self.phase = Phase::Decoding { frame: h.frame, received: now, retry_at: None };
         Some(Delivered { epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
+    }
+
+    /// A synchronous decoder consumed this key without producing a picture. No P-frame
+    /// can follow until KeyReady. Arm only after that feedback, never on mere arrival.
+    pub fn key_no_output(&mut self, epoch: u32, frame: u32, now: Instant) {
+        if let Phase::Decoding { frame: expected, retry_at, .. } = &mut self.phase
+            && epoch == self.epoch && frame == *expected && retry_at.is_none()
+        {
+            *retry_at = Some(now + EMPTY_KEY_RETRY * (1 << self.empty_key_streak.min(3)));
+            self.empty_key_streak = self.empty_key_streak.saturating_add(1);
+        }
     }
 
     /// Call only when the decoder actually outputs the keyframe image.
     pub fn key_decoded(&mut self, epoch: u32, frame: u32) -> Option<Msg> {
-        let Phase::Decoding { frame: expected, received } = self.phase else { return None };
+        let Phase::Decoding { frame: expected, received, .. } = self.phase else { return None };
         if epoch != self.epoch || frame != expected {
             return None;
         }
+        self.empty_key_streak = 0;
         self.phase = Phase::Playing { next: frame.wrapping_add(1) };
         self.recovered = self.lost_at.take().map(|t| {
             (received.duration_since(t), self.last_out.map(|before| received.duration_since(before)))
@@ -238,6 +252,9 @@ impl Reorder {
         if matches!(self.phase, Phase::Start) {
             return Some(now);
         }
+        if let Phase::Decoding { retry_at, .. } = self.phase {
+            return retry_at;
+        }
         let n = self.next()?;
         // Loss expiry is strict; resend thresholds are inclusive.
         let after = Duration::from_nanos(1);
@@ -259,10 +276,14 @@ impl Reorder {
         earliest
     }
 
-    /// The initial tick requests the first epoch. No retries while waiting for the stream or decoder.
+    /// No retry for a stream in flight or a busy decoder. A confirmed no-output result
+    /// advances once to a new epoch; it is not evidence of network packet loss.
     pub fn tick(&mut self, now: Instant) -> Option<Msg> {
         if matches!(self.phase, Phase::Start) {
             return Some(self.request_key());
+        }
+        if let Phase::Decoding { retry_at, .. } = self.phase {
+            return retry_at.is_some_and(|due| now >= due).then(|| self.request_key());
         }
         let n = self.next()?;
         let gap = self.gap_since.is_some_and(|t| now.duration_since(t) > self.waits(n).0);
@@ -403,6 +424,57 @@ mod tests {
         assert_eq!(r.mark_need_key(3, later), need(4));
         assert_eq!(r.recovered, None);
         assert_eq!((r.epoch(), r.key_requests, r.lost), (4, 4, 2));
+    }
+
+    #[test]
+    fn no_output_key_retries_once_and_old_feedback_cannot_unblock_the_new_epoch() {
+        let t = Instant::now();
+        let mut r = Reorder::default();
+        assert_eq!(r.tick(t), need(1));
+        receive(&mut r, frame(1, 10, true, t)).unwrap();
+        r.key_no_output(0, 10, t);
+        r.key_no_output(1, 11, t);
+        assert_eq!(r.next_deadline(t), None);
+        r.key_no_output(1, 10, t);
+        r.key_no_output(1, 10, t + EMPTY_KEY_RETRY / 2);
+        let due = t + EMPTY_KEY_RETRY;
+        assert_eq!(r.next_deadline(t), Some(due));
+        assert_eq!(r.tick(due - Duration::from_nanos(1)), None);
+        assert_eq!(r.tick(due), need(2));
+        assert_eq!(r.tick(due + Duration::from_secs(30)), None);
+        assert_eq!(r.next(), None);
+        receive(&mut r, frame(2, 10, true, due)).unwrap();
+        r.key_no_output(1, 10, due);
+        assert_eq!(r.key_decoded(1, 10), None);
+        assert_eq!(r.next_deadline(due), None);
+        r.key_no_output(2, 10, due);
+        assert_eq!(r.next_deadline(due), Some(due + EMPTY_KEY_RETRY * 2));
+        assert_eq!(r.key_decoded(2, 10), ready(2, 10));
+        assert_eq!(r.tick(due + EMPTY_KEY_RETRY * 2), None);
+        assert_eq!(push(&mut r, 2, 11, false, due), [11]);
+        assert_eq!((r.lost, r.key_requests), (0, 2));
+    }
+
+    #[test]
+    fn empty_key_backoff_caps_and_success_resets_it() {
+        let mut now = Instant::now();
+        let mut r = Reorder::default();
+        assert_eq!(r.tick(now), need(1));
+        for (i, ms) in [500, 1000, 2000, 4000, 4000, 4000].into_iter().enumerate() {
+            let epoch = i as u32 + 1;
+            receive(&mut r, frame(epoch, 7, true, now)).unwrap();
+            r.key_no_output(epoch, 7, now);
+            now += Duration::from_millis(ms);
+            assert_eq!(r.next_deadline(now), Some(now));
+            assert_eq!(r.tick(now), need(epoch + 1));
+            assert_eq!(r.tick(now), None);
+        }
+        receive(&mut r, frame(7, 7, true, now)).unwrap();
+        assert_eq!(r.key_decoded(7, 7), ready(7, 7));
+        assert_eq!(r.restart_epoch(7), need(8));
+        receive(&mut r, frame(8, 7, true, now)).unwrap();
+        r.key_no_output(8, 7, now);
+        assert_eq!(r.next_deadline(now), Some(now + EMPTY_KEY_RETRY));
     }
 
     #[test]

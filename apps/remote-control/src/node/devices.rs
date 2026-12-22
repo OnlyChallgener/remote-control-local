@@ -16,11 +16,9 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
             continue;
         }
         let label = discovery::interface_label(&i);
-        if discovery::is_virtual_adapter_label(&label) {
-            continue;
-        }
+        let [gw_v4, gw_v6] = discovery::gateway_families(&i);
         let is_overlay = discovery::is_overlay_or_tun_adapter(&label, i.if_type);
-        if let Some(p) = port6 {
+        if let Some(p) = port6 && !discovery::local_only_bridge(&label, gw_v6) {
             let global = i.ipv6.iter().zip(i.ipv6_addr_flags.iter().map(Some).chain(std::iter::repeat(None))).find(|(n, f)| {
                 let a = n.addr();
                 (a.segments()[0] & 0xe000) == 0x2000 && f.is_none_or(|f| !f.temporary && !f.deprecated && !f.tentative)
@@ -31,12 +29,13 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
             }
         }
         if let Some(p) = port4
+            && !discovery::local_only_bridge(&label, gw_v4)
             && let Some(n) = i.ipv4.iter().find(|n| discovery::usable_ipv4(n.addr()))
         {
             let a = SocketAddr::new(IpAddr::V4(n.addr()), p);
             if is_overlay {
                 overlay4.push(a);
-            } else if i.gateway.is_some() {
+            } else if gw_v4 {
                 gw4.push(a);
             } else {
                 phys_other4.push(a);

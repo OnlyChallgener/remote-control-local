@@ -21,7 +21,6 @@ use crate::{
     proto::{AudioCfg, MonitorDesc, WindowDesc},
     quality::{self, Res},
     theme,
-    view_scale::{self, ViewMode},
     window,
 };
 
@@ -340,7 +339,6 @@ pub(super) enum Part {
 /// A choice in the 画面 or 声音 menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Chip {
-    View(ViewMode),
     Res(Res),
     Fps(u8),
     Mbps(u16),
@@ -352,16 +350,8 @@ pub(super) enum Chip {
 }
 
 impl Chip {
-    pub(super) fn enabled(self, (_, native): (ViewMode, bool)) -> bool {
+    pub(super) fn on(self, q: &quality::Choice, a: &AudioCfg) -> bool {
         match self {
-            Chip::View(ViewMode::Native) => native,
-            _ => true,
-        }
-    }
-
-    pub(super) fn on(self, q: &quality::Choice, a: &AudioCfg, view: ViewMode) -> bool {
-        match self {
-            Chip::View(mode) => view == mode,
             Chip::Res(r) => q.res == r,
             Chip::Fps(f) => q.fps == f,
             Chip::Mbps(m) => q.mbps == m,
@@ -373,11 +363,8 @@ impl Chip {
         }
     }
 
-    pub(super) fn choose(self, owner: HWND) {
+    pub(super) fn choose(self) {
         match self {
-            Chip::View(mode) => {
-                view_scale::request(owner, mode);
-            }
             Chip::Res(r) => quality::choose(|c| c.res = r),
             Chip::Fps(f) => quality::choose(|c| c.fps = f),
             Chip::Mbps(m) => quality::choose(|c| c.mbps = m),

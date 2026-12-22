@@ -22,22 +22,22 @@ pub const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
 
 pub async fn read_keyframe_stream(
     recv: &mut iroh::endpoint::RecvStream,
-) -> Option<(KeyframeStreamHeader, Bytes)> {
+) -> Result<(KeyframeStreamHeader, Bytes), Option<u32>> {
     let mut hdr = [0u8; KeyframeStreamHeader::SIZE];
     if recv.read_exact(&mut hdr).await.is_err() {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(None);
     }
     let Some(header) = KeyframeStreamHeader::parse(&hdr, MAX_KEYFRAME_BYTES) else {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(None);
     };
     let mut payload = vec![0u8; header.len as usize];
     if recv.read_exact(&mut payload).await.is_err() {
         let _ = recv.stop(0u32.into());
-        return None;
+        return Err(Some(header.epoch));
     }
-    Some((header, payload.into()))
+    Ok((header, payload.into()))
 }
 
 pub enum FramePush {
@@ -51,9 +51,15 @@ pub enum FramePush {
 pub enum RxEvent {
     Keyframe { header: KeyframeStreamHeader, payload: Bytes },
     KeyDecoded { epoch: u32, frame: u32 },
+    KeyNoOutput { epoch: u32, frame: u32 },
+    // A decoder error also invalidates a live datagram chain. A buffered
+    // picture, by contrast, can still be released by the next datagram.
+    DecodeFailed { epoch: u32 },
     // Decoder output couldn't produce a valid visible frame for this epoch.
     InvalidFrame { epoch: u32 },
-    RestartEpoch,
+    /// Restart recovery; when `Some(epoch)`, only restart if that epoch is still active.
+    RestartEpoch(Option<u32>),
+    ExpectPathEpoch(u64),
     PathEpoch(u64),
 }
 
@@ -103,7 +109,7 @@ impl Pictures {
         sample: &mut impl FnMut(Sample),
     ) {
         if let Some((h, _)) = ShardHeader::parse(datagram)
-            && u64::from(h.path_epoch) == self.asm.path_epoch()
+            && self.asm.accepts_path_epoch(u64::from(h.path_epoch))
         {
             self.ro.on_shard(self.ro.epoch(), h.frame, now);
             sample(Sample::Shard(h, datagram.len()));
@@ -138,6 +144,15 @@ impl Pictures {
             complete_at: now,
         };
         self.ro.push_into(d, now, out);
+    }
+
+    /// Same logical picture-byte unit as assembled datagrams, excluding transport
+    /// overhead. Sample accepted recovery payloads exactly once, before decode/ACK.
+    fn receive_key(&mut self, header: KeyframeStreamHeader, payload: Bytes, now: Instant, sample: &mut impl FnMut(Sample)) -> Option<Delivered> {
+        let bytes = payload.len();
+        let d = self.ro.keyframe_received(header, payload, now)?;
+        sample(Sample::Picture { frame: d.frame, host_us: d.header.host_us, bytes, recovered: false });
+        Some(d)
     }
 
     fn note_queued(&mut self, epoch: u32, frame: u32) {
@@ -215,13 +230,14 @@ pub async fn run(
                 let now = Instant::now();
                 match ev {
                     RxEvent::Keyframe { header, payload } => {
-                        if let Some(d) = rx.ro.keyframe_received(header, payload, now) {
+                        if let Some(d) = rx.receive_key(header, payload, now, &mut sample) {
                             delivered.push(d);
                             if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
                                 return;
                             }
                         }
                     }
+                    RxEvent::KeyNoOutput { epoch, frame } => rx.ro.key_no_output(epoch, frame, now),
                     RxEvent::KeyDecoded { epoch, frame } => {
                         if let Some(msg) = rx.ro.key_decoded(epoch, frame) {
                             let _ = ctrl.send(msg);
@@ -230,24 +246,28 @@ pub async fn run(
                             sample(Sample::Recovered(after, still));
                         }
                     }
-                    RxEvent::InvalidFrame { epoch } => {
+                    RxEvent::DecodeFailed { epoch } | RxEvent::InvalidFrame { epoch } => {
                         if let Some(msg) = rx.ro.mark_need_key(epoch, now) {
                             rx.clear_meta();
                             let _ = ctrl.send(msg);
                             sample(Sample::Loss { missing: None, asked: true });
                         }
                     }
-                    RxEvent::RestartEpoch => {
-                        let epoch = rx.ro.epoch();
+                    RxEvent::RestartEpoch(target_epoch) => {
+                        let epoch = target_epoch.unwrap_or_else(|| rx.ro.epoch());
                         if let Some(msg) = rx.ro.restart_epoch(epoch) {
                             rx.clear_meta();
                             let _ = ctrl.send(msg);
                             sample(Sample::Loss { missing: None, asked: true });
                         }
                     }
+                    RxEvent::ExpectPathEpoch(epoch) => {
+                        rx.asm.expect_path_epoch(epoch);
+                    }
                     RxEvent::PathEpoch(epoch) => {
                         rx.asm.set_path_epoch(epoch);
-                        rx.clear_meta();
+                        let cur = rx.asm.path_epoch();
+                        rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
                     }
                 }
             }
@@ -426,6 +446,24 @@ mod tests {
         let report = rx.asm.take_report();
         assert_eq!(report.valid_frames, 3);
         assert_eq!(report.repaired_on_time, 1);
+    }
+
+    #[test]
+    fn reliable_key_bytes_are_sampled_once_without_fabricating_datagram_or_decode_stats() {
+        let now = Instant::now();
+        let mut rx = Pictures::new();
+        assert_eq!(rx.ro.tick(now), Some(Msg::NeedKey { epoch: 1 }));
+        let (h, payload) = make_keyframe_stream(1, 7, &[1; 100]);
+        let mut sizes = Vec::new();
+        let mut sample = |s| match s {
+            Sample::Picture { bytes, recovered: false, .. } => sizes.push(bytes),
+            _ => panic!("not a datagram, FEC recovery or decoder output"),
+        };
+        assert!(rx.receive_key(KeyframeStreamHeader { epoch: 0, ..h }, payload.clone(), now, &mut sample).is_none());
+        assert!(rx.receive_key(h, payload.clone(), now, &mut sample).is_some());
+        assert!(rx.receive_key(h, payload.clone(), now, &mut sample).is_none());
+        assert_eq!(sizes, [payload.len()]);
+        assert_eq!(rx.ro.next(), None);
     }
 
     #[test]

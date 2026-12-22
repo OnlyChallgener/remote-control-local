@@ -980,6 +980,11 @@ async fn stream(
                 if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
                 // The display may have recovered while the hint waited in the queue.
                 let no_display_hint = matches!(m, Msg::Hint { what: HINT_NO_DISPLAY });
+                #[cfg(windows)]
+                if no_display_hint {
+                    let mut hints = no_display_hints.lock().unwrap();
+                    if !hints.take_current(sh.absence.lock().unwrap().ticket()) { continue; }
+                }
                 if no_display_hint && no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) {
                     continue;
                 }
@@ -1477,11 +1482,21 @@ async fn watch_path(
 // order, so only a drop at the tail can require a retry. Never hold the lock over I/O.
 #[derive(Default)]
 struct NoDisplayHints {
+    #[cfg(windows)]
+    tickets: std::collections::VecDeque<Instant>,
     pending: usize,
     retry: bool,
 }
 
 impl NoDisplayHints {
+    #[cfg(windows)]
+    fn take_current(&mut self, current: Option<Instant>) -> bool {
+        let ticket = self.tickets.pop_front();
+        if ticket.is_some() && ticket == current { return true; }
+        self.finish(false);
+        false
+    }
+
     fn reserve(&mut self, changed: bool) -> bool {
         if !changed && !self.retry { return false; }
         self.retry = false;
@@ -1548,7 +1563,18 @@ async fn watch_hint(
     let _ = can_unlock;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
+        #[cfg(windows)]
+        tokio::select! {
+            _ = tick.tick() => {},
+            _ = sh.hint_changed.notified() => {},
+        }
+        #[cfg(not(windows))]
         tick.tick().await;
+        #[cfg(windows)]
+        let ticket = sh.absence.lock().unwrap().ticket();
+        #[cfg(windows)]
+        let no_display = ticket.is_some();
+        #[cfg(not(windows))]
         let no_display = sh.no_display.load(Ordering::Relaxed);
         let Ok((hint, locked)) = tokio::task::spawn_blocking(move || {
             let hint = if crate::desktop::active_rdp_session() {
@@ -1589,9 +1615,12 @@ async fn watch_hint(
         let _ = locked;
         let changed = hint != last;
         if hint == HINT_NO_DISPLAY {
-            if !sh.no_display.load(Ordering::Acquire) || !no_display_hints.lock().unwrap().reserve(changed) {
-                continue;
-            }
+            let mut hints = no_display_hints.lock().unwrap();
+            #[cfg(windows)]
+            if ticket != sh.absence.lock().unwrap().ticket() { continue; }
+            if !sh.no_display.load(Ordering::Acquire) || !hints.reserve(changed) { continue; }
+            #[cfg(windows)]
+            hints.tickets.push_back(ticket.expect("confirmed absence"));
         } else if !changed {
             continue;
         }
@@ -1662,6 +1691,42 @@ enum InjectCmd {
         is_pin: bool,
         reply: tokio::sync::oneshot::Sender<std::result::Result<(), u8>>,
     },
+}
+
+#[cfg(windows)]
+impl InjectCmd {
+    // The presentation hint is debounced. Input must never depend on when
+    // the viewer receives it. Release held controls even if the up was queued.
+    fn guard_display(self, absent: bool, display: DisplayRect) -> Self {
+        if absent && matches!(self,
+            Self::Move { .. } | Self::MouseDelta { .. } | Self::Button { .. }
+            | Self::ImeProbe { .. } | Self::Touch { .. } | Self::Pen { .. }
+            | Self::Wheel { .. } | Self::Key { .. } | Self::LockKeys(_)
+            | Self::Text { .. } | Self::Gamepad(_))
+        {
+            Self::ReleaseAll { display, reason: "no_display" }
+        } else {
+            self
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn absence_blocks_input_before_hint_and_preserves_release() {
+    let display = DisplayRect::default();
+    let key = |down| InjectCmd::Key { display, scan: 0x1d, down };
+    for cmd in [key(true), key(false), InjectCmd::Move { display, x: 1, y: 2 },
+        InjectCmd::MouseDelta { display, dx: 1, dy: 2 }, InjectCmd::LockKeys(2)]
+    {
+        // Input received while absent cannot be replayed on recovery.
+        let queued = cmd.guard_display(true, display);
+        assert!(matches!(queued.guard_display(false, display), InjectCmd::ReleaseAll { .. }));
+    }
+    assert!(matches!(key(true).guard_display(false, display), InjectCmd::Key { .. }));
+    assert!(matches!(key(true).guard_display(false, display).guard_display(true, display),
+        InjectCmd::ReleaseAll { .. }));
+    assert!(matches!(InjectCmd::CancelTouch("away").guard_display(true, display), InjectCmd::CancelTouch(_)));
 }
 
 fn select_monitor(sh: &PipeShared, index: u8) -> Result<bool> {
@@ -2275,6 +2340,10 @@ async fn control_loop(
                 if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                 continue;
             }
+            #[cfg(windows)]
+            let cmd = if touch_output.no_display.load(Ordering::Acquire) {
+                cmd.guard_display(true, *touch_output.display.lock().unwrap())
+            } else { cmd };
             match cmd {
                 InjectCmd::CancelTouch(reason) => inj.cancel_touch(reason),
                 InjectCmd::Touch { display, frame, rejection } => {
@@ -2507,7 +2576,9 @@ async fn control_loop(
         let display = *sh.display.lock().unwrap();
         // A queued input command cannot cross a privacy fence, even if the
         // injector wakes only after the display is visible again.
-        let send_input = |cmd| {
+        let send_input = |cmd: InjectCmd| {
+            #[cfg(windows)]
+            let cmd = cmd.guard_display(sh.no_display.load(Ordering::Acquire), display);
             #[cfg(windows)]
             if matches!(cmd, InjectCmd::CancelTouch(_) | InjectCmd::ReleaseAll { .. }) {
                 ime_session.invalidate();
@@ -3112,6 +3183,23 @@ mod tests {
         assert!(!host_message_allowed(&up, true, true));
         assert!(host_message_allowed(&up, false, false));
         assert!(super::normalize_ime_up(up).1.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn no_display_queue_rejects_older_confirmed_absence() {
+        let mut hints = NoDisplayHints::default();
+        let first = std::time::Instant::now();
+        let second = first + std::time::Duration::from_secs(3);
+        for ticket in [first, second] {
+            assert!(hints.reserve(true));
+            hints.tickets.push_back(ticket);
+        }
+        assert!(!hints.take_current(Some(second)));
+        assert!(!hints.reserve(false));
+        assert!(hints.take_current(Some(second)));
+        hints.finish(true);
+        assert!(!hints.reserve(false));
     }
 
     #[test]

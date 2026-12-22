@@ -260,6 +260,11 @@ impl PauseStatus {
         emit("connecting");
     }
 
+    fn publish_if_current(&self, reader: u64, publish: impl FnOnce()) {
+        let current = self.reader.lock().unwrap();
+        if *current == reader { publish(); }
+    }
+
     fn set(&self, reader: u64, on: bool, emit: impl FnOnce(&'static str)) {
         let current = self.reader.lock().unwrap();
         if *current != reader { return; }
@@ -1265,7 +1270,7 @@ fn send_rx_event(sh: &Shared, ev: rc_viewer::video_rx::RxEvent) -> bool {
 fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
     if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
         *last_key_req = Some(now);
-        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch) {
+        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None)) {
             let _ = sh.ctrl.send(Msg::NeedKey { epoch: 0 });
         }
     }

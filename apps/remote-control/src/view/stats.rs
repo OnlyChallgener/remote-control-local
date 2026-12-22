@@ -282,6 +282,12 @@ fn stats_panel(
     StatsPanel { tone, badge, rows }
 }
 
+/// Accepted video frame payload (datagrams + reliable keys), not QUIC wire speed.
+#[cfg(any(windows, test))]
+fn received_mbps(bytes: u64, interval: Duration) -> f64 {
+    if interval.is_zero() { 0.0 } else { bytes as f64 * 8.0 / interval.as_secs_f64() / 1e6 }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn stats_loop(
     sh: Arc<Shared>,
@@ -319,8 +325,10 @@ pub(super) async fn stats_loop(
     tick.tick().await;
     for t in 1u64.. {
         tick.tick().await;
-        let window_ms = last_tick.elapsed().as_millis() as u64;
-        last_tick = Instant::now();
+        let now = Instant::now();
+        let interval = now.duration_since(last_tick);
+        let window_ms = interval.as_millis() as u64;
+        last_tick = now;
         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -361,7 +369,7 @@ pub(super) async fn stats_loop(
         let host = host_opt.unwrap_or_default();
         let has_host = !host_seq_str.is_empty();
         let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
-        let k = std::mem::take(&mut *counters.lock().unwrap());
+        let (k, sample_interval) = counters.lock().unwrap().sample(Instant::now());
         let (path, path_addr, path_rtt) = net::selected_path(&conn);
         if path_addr != last_path {
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
@@ -390,6 +398,9 @@ pub(super) async fn stats_loop(
         let total = host_ms + net_ms + local_ms;
         let (in50, in95) = (percentile(&inp, 50.0), percentile(&inp, 95.0));
         let skipped = host.skipped_pm as f64 / 10.0;
+        #[cfg(windows)]
+        let mbps = received_mbps(k.bytes, sample_interval);
+        #[cfg(not(windows))]
         let mbps = k.bytes as f64 * 8.0 / 1e6;
         let rate_mbps = host.rate_kbps as f64 / 1000.0;
         let decode_ms = percentile(&r.decode_ms, 50.0);
@@ -404,7 +415,11 @@ pub(super) async fn stats_loop(
             || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
         let active_degrade_hint = if degraded {
             if degrade_hint_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                degrade_hint = crate::doctor::session_degrade_hint(is_en());
+                let en = is_en();
+                degrade_hint = tokio::task::spawn_blocking(move || crate::doctor::session_degrade_hint(en))
+                    .await
+                    .ok()
+                    .flatten();
                 degrade_hint_checked = Some(Instant::now());
             }
             degrade_hint.as_deref()
@@ -435,8 +450,15 @@ pub(super) async fn stats_loop(
             None => toolbar::update(tone, badge, rows, paused),
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
+        #[cfg(windows)]
+        let bitrate = {
+            let target = if has_host { format!("{rate_mbps:.1}") } else { "n/a".to_owned() };
+            format!("| video rx {mbps:>5.1} Mbps, encoder target {target} Mbps")
+        };
+        #[cfg(not(windows))]
+        let bitrate = format!("{mbps:>5.1}/{rate_mbps:>4.1} Mbps");
         let stats_line = format!(
-            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
+            "{t:>4}s {:>3} fps {bitrate} {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
             r.presented,
             net::path_label(path),
             ms(host.encode_p50_us),
@@ -526,6 +548,7 @@ async fn apply_referee_decision(
                 .then(|| iroh::endpoint::PathId::from(prev_active));
             let ep = sh.active_ep.lock().unwrap().endpoint.clone();
             let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
+            send_rx_event(sh, rc_viewer::video_rx::RxEvent::ExpectPathEpoch(u64::from(epoch)));
             let _ = sh.ctrl.send(Msg::PathEpoch { epoch, path_id });
             log!(
                 "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
@@ -595,18 +618,19 @@ pub(super) async fn referee_loop(
                 referee.on_delivery(now, snap)
             }
             RefereeInput::Ack(epoch, ok) => {
+                let decision = referee.on_nomination_ack(now, epoch, ok);
                 if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
                     send_rx_event(&sh, rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
                 } else if !ok && referee.trial_path().is_none() {
                     log!("path_referee: host rejected non-trial nomination epoch={epoch}");
                 }
-                referee.on_nomination_ack(now, epoch, ok)
+                decision
             }
             RefereeInput::Tick => {
-                let candidates = rc_net::referee::candidates_from_conn(
+                let candidates = rc_net::referee::candidates_from_conn_with_route(
                     &conn,
                     &primary_relays,
-                    |ip| net::is_lan(ip) || net::on_own_link(ip),
+                    |sa| net::egress_kind(sa) == rc_net::select::EgressKind::PhysicalOnLink,
                 );
                 let demanded_bps = sh.demanded_bps.load(Ordering::Relaxed);
                 let active = !sh.paused.load(Ordering::Relaxed)
@@ -785,6 +809,13 @@ async fn script_line(sh: &Shared, line: &str) {
 mod tests {
     use super::*;
     use net::PathKind;
+
+    #[test]
+    fn delivered_rate_uses_actual_sample_duration() {
+        assert_eq!(received_mbps(125_000, Duration::from_millis(500)), 2.0);
+        assert_eq!(received_mbps(125_000, Duration::from_secs(2)), 0.5);
+        assert_eq!(received_mbps(0, Duration::ZERO), 0.0);
+    }
 
     #[test]
     fn paused_public_relay_without_frames_keeps_the_network_estimate() {

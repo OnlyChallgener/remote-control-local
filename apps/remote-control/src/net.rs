@@ -437,7 +437,7 @@ fn same_prefix(a: std::net::Ipv6Addr, b: std::net::Ipv6Addr, len: u8) -> bool {
 #[derive(Clone, Debug)]
 struct EgressIface {
     index: u32,
-    is_virtual: bool,
+    is_virtual: [bool; 2], // IPv4 and IPv6 eligibility can differ for a VM uplink.
     #[cfg(any(test, not(windows)))]
     ipv4: Vec<(std::net::Ipv4Addr, u8)>,
     #[cfg(any(test, not(windows)))]
@@ -466,6 +466,36 @@ pub fn invalidate_egress_cache() {
     EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Read the local OS route table, not the network. Address-only snapshots
+/// intentionally skip gateway-neighbor resolution; query once per snapshot and
+/// only if a Windows VM NIC needs to be distinguished from a host-only bridge.
+#[cfg(windows)]
+fn windows_gateway_ifindices() -> std::collections::HashSet<(u32, bool)> {
+    use windows::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2},
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC},
+    };
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: IP Helper owns the variable-length array until FreeMibTable.
+    unsafe {
+        if GetIpForwardTable2(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
+            return Default::default();
+        }
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let indices = rows.iter().filter(|r| {
+            r.DestinationPrefix.PrefixLength == 0 && !r.Loopback && r.InterfaceIndex != 0
+                && match r.NextHop.si_family {
+                    AF_INET => r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0,
+                    AF_INET6 => r.NextHop.Ipv6.sin6_addr.u.Byte != [0; 16],
+                    _ => false,
+                }
+        }).map(|r| (r.InterfaceIndex, r.NextHop.si_family == AF_INET6)).collect();
+        FreeMibTable(table.cast());
+        indices
+    }
+}
+
 fn iface_snapshot() -> Arc<IfaceSnapshot> {
     let mut guard = IFACE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref snap) = *guard
@@ -475,18 +505,13 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
     }
     #[cfg(windows)]
     let interfaces = netdev_snapshot::address_snapshot();
+    #[cfg(windows)]
+    let vm_gateways = std::cell::OnceCell::new();
     #[cfg(unix)]
     let interfaces = netdev::get_interfaces();
     let mut ifaces = Vec::new();
     let mut own_v6_prefixes = Vec::new();
     for i in interfaces.into_iter().filter(|i| i.is_up() && !i.is_loopback()) {
-        for n in &i.ipv6 {
-            let addr = n.addr();
-            let len = n.prefix_len();
-            if is_public_v6(&addr) && (48..=64).contains(&len) {
-                own_v6_prefixes.push((addr, len));
-            }
-        }
         let label = crate::discovery::format_interface_label(
             &i.name,
             i.friendly_name.as_deref(),
@@ -504,8 +529,22 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
             netdev::interface::types::InterfaceType::Tunnel
                 | netdev::interface::types::InterfaceType::ProprietaryVirtual
         );
-        let is_virtual = crate::discovery::is_virtual_adapter_label(&label)
-            || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
+        #[cfg(windows)]
+        let gateways = [false, true].map(|ipv6| crate::discovery::is_gateway_vm_ethernet_label(&label)
+            && vm_gateways.get_or_init(windows_gateway_ifindices).contains(&(i.index, ipv6)));
+        #[cfg(unix)]
+        let gateways = [false; 2];
+        let overlay = crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
+        let is_virtual = gateways.map(|gw| overlay || crate::discovery::local_only_bridge(&label, gw));
+        if !is_virtual[1] {
+            for n in &i.ipv6 {
+                let addr = n.addr();
+                let len = n.prefix_len();
+                if is_public_v6(&addr) && (48..=64).contains(&len) {
+                    own_v6_prefixes.push((addr, len));
+                }
+            }
+        }
         #[cfg(any(test, not(windows)))]
         let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
         #[cfg(any(test, not(windows)))]
@@ -534,6 +573,7 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
 #[cfg(any(test, windows))]
 fn classify_route_by_index(
     if_index: u32,
+    ipv6: bool,
     next_hop_on_link: bool,
     ifaces: &[EgressIface],
 ) -> rc_net::select::EgressKind {
@@ -541,7 +581,7 @@ fn classify_route_by_index(
     let Some(iface) = ifaces.iter().find(|i| i.index == if_index) else {
         return EgressKind::Other;
     };
-    if iface.is_virtual {
+    if iface.is_virtual[usize::from(ipv6)] {
         EgressKind::VirtualOverlay
     } else if next_hop_on_link {
         EgressKind::PhysicalOnLink
@@ -631,7 +671,7 @@ fn classify_egress(
     if scope_id != 0
         && let Some(iface) = ifaces.iter().find(|i| i.index == scope_id)
     {
-        if iface.is_virtual {
+        if iface.is_virtual[usize::from(remote_ip.is_ipv6())] {
             return EgressKind::VirtualOverlay;
         }
         let on_link = match remote_ip {
@@ -652,7 +692,7 @@ fn classify_egress(
         if !owns_local {
             continue;
         }
-        if iface.is_virtual {
+        if iface.is_virtual[usize::from(remote_ip.is_ipv6())] {
             return EgressKind::VirtualOverlay;
         }
         matched_physical = Some(iface);
@@ -692,7 +732,7 @@ pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
     let snap = iface_snapshot();
     #[cfg(windows)]
     let kind = match windows_best_route(addr) {
-        Some((if_index, next_hop_on_link)) => classify_route_by_index(if_index, next_hop_on_link, &snap.ifaces),
+        Some((if_index, next_hop_on_link)) => classify_route_by_index(if_index, addr.is_ipv6(), next_hop_on_link, &snap.ifaces),
         None => rc_net::select::EgressKind::Other,
     };
     #[cfg(not(windows))]
@@ -741,6 +781,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routed_vm_eligibility_is_per_address_family() {
+        use rc_net::select::EgressKind;
+        let i = EgressIface { index: 7, is_virtual: [true, false], ipv4: Vec::new(), ipv6: Vec::new() };
+        let ifaces = [i];
+        assert_eq!(classify_route_by_index(7, false, true, &ifaces), EgressKind::VirtualOverlay);
+        assert_eq!(classify_route_by_index(7, true, true, &ifaces), EgressKind::PhysicalOnLink);
+        assert_eq!(classify_route_by_index(7, true, false, &ifaces), EgressKind::Other);
+    }
+
+    #[test]
     fn egress_classifier_distinguishes_physical_on_link_overlay_and_hijacked_routes() {
         use rc_net::select::EgressKind;
         use std::net::{Ipv4Addr, Ipv6Addr};
@@ -748,7 +798,7 @@ mod tests {
         let ifaces = vec![
             EgressIface {
                 index: 6,
-                is_virtual: false,
+                is_virtual: [false; 2],
                 ipv4: vec![(Ipv4Addr::new(192, 168, 1, 10), 24)],
                 ipv6: vec![
                     ("240e:3b4:1::10".parse::<Ipv6Addr>().unwrap(), 64),
@@ -757,7 +807,7 @@ mod tests {
             },
             EgressIface {
                 index: 66,
-                is_virtual: true,
+                is_virtual: [true; 2],
                 // ZeroTier configured with an overlapping 192.168.1.0/24 subnet, 10.147.20.0/24,
                 // and a duplicate link-local IPv6 address.
                 ipv4: vec![
@@ -768,7 +818,7 @@ mod tests {
             },
             EgressIface {
                 index: 77,
-                is_virtual: true,
+                is_virtual: [true; 2],
                 // Clash TUN adapter.
                 ipv4: vec![(Ipv4Addr::new(198, 18, 0, 1), 16)],
                 ipv6: vec![],
@@ -777,14 +827,14 @@ mod tests {
 
         // Kernel route-table classification (Windows GetBestRoute2 path):
         // Physical NIC + zero next-hop (direct on-link) -> PhysicalOnLink.
-        assert_eq!(classify_route_by_index(6, true, &ifaces), EgressKind::PhysicalOnLink);
+        assert_eq!(classify_route_by_index(6, false, true, &ifaces), EgressKind::PhysicalOnLink);
         // Same physical NIC + gateway next-hop (e.g. more-specific route via gateway on same subnet) -> Other.
-        assert_eq!(classify_route_by_index(6, false, &ifaces), EgressKind::Other);
+        assert_eq!(classify_route_by_index(6, false, false, &ifaces), EgressKind::Other);
         // Virtual/overlay/TUN NIC -> VirtualOverlay regardless of next-hop.
-        assert_eq!(classify_route_by_index(66, true, &ifaces), EgressKind::VirtualOverlay);
-        assert_eq!(classify_route_by_index(77, false, &ifaces), EgressKind::VirtualOverlay);
+        assert_eq!(classify_route_by_index(66, false, true, &ifaces), EgressKind::VirtualOverlay);
+        assert_eq!(classify_route_by_index(77, false, false, &ifaces), EgressKind::VirtualOverlay);
         // Unknown interface index fails closed to Other.
-        assert_eq!(classify_route_by_index(999, true, &ifaces), EgressKind::Other);
+        assert_eq!(classify_route_by_index(999, false, true, &ifaces), EgressKind::Other);
 
         // Unix fallback classification (local IP + scope_id + prefix):
         // True physical on-link IPv4.

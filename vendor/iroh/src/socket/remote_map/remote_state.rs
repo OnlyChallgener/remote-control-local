@@ -1050,13 +1050,32 @@ impl RemoteStateActor {
                 }
                 conn_state.nominated = None;
             }
-            if conn_state.fast_failover && !conn_state.is_client {
-                continue;
-            }
+            // When `conn_state.nominated` is `None` (initial startup or after a nominated path
+            // died), let the server fall back to `apply_selected_path` so it never gets stuck
+            // with every path in Backup; `is_client` below still prevents server-side path closing.
             let effective = self
                 .state
                 .effective_selected_for_conn(conn_state.fast_failover)
                 .unwrap_or_else(|| selected.clone());
+
+            let is_client = conn.side().is_client();
+            let effective = if !is_client && !conn_state.paths.values().any(|ft| ft == &effective) {
+                // Peer-level `effective` is absent on this server connection (e.g. a sibling
+                // connection uses a different path); pick the best non-closing path on this
+                // connection so it never stays with every path in Backup and no selected path.
+                let Some(fallback) = conn_state
+                    .paths
+                    .iter()
+                    .filter(|(pid, _)| !conn_state.closing_paths.contains(pid))
+                    .min_by_key(|(pid, ft)| (ft.is_relay(), conn.path_stats(**pid).map(|s| s.rtt), **pid))
+                    .map(|(_, ft)| ft.clone())
+                else {
+                    continue;
+                };
+                fallback
+            } else {
+                effective
+            };
 
             // Open path if it doesn't exist yet.
             self.state
@@ -1066,7 +1085,6 @@ impl RemoteStateActor {
             // IP path to keep before closing redundant IP paths. Otherwise closing paths
             // in a loop while checking `paths.len() > 1` (which only shrinks on async
             // `NoqPathEvent::Abandoned`) closes every direct IP path when relay is selected.
-            let is_client = conn.side().is_client();
             let keep_ip_id = if is_client {
                 select_ip_path_to_keep(
                     &conn_state.paths,
@@ -1078,7 +1096,6 @@ impl RemoteStateActor {
                 None
             };
 
-            let fast_failover = conn_state.fast_failover;
             let paths = &conn_state.paths;
             let closing_paths = &mut conn_state.closing_paths;
             for (path_id, path_fourtuple) in paths.iter() {
@@ -1116,10 +1133,29 @@ impl RemoteStateActor {
                     continue;
                 }
 
-                // Set path status: The selected path becomes Available, all other paths
-                // become Backup.
-                self.state
-                    .set_path_status(*conn_id, fast_failover, &path, path_fourtuple);
+                // Set path status: The selected path for this connection becomes Available,
+                // all other paths become Backup.
+                let status = if path_fourtuple == &effective {
+                    PathStatus::Available
+                } else {
+                    PathStatus::Backup
+                };
+                match path.set_status(status) {
+                    Err(error) => warn!(?error, network_path = ?path_fourtuple, ?status, "set_status failed"),
+                    Ok(prev_status) if prev_status != status => {
+                        event!(
+                            target: "iroh::_events::path::set_status",
+                            Level::DEBUG,
+                            remote = %self.state.endpoint_id.fmt_short(),
+                            %conn_id,
+                            path_id = %path.id(),
+                            network_path = %path_fourtuple,
+                            ?status,
+                            ?prev_status,
+                        );
+                    }
+                    Ok(_) => {}
+                }
             }
 
             // Record the new selected path in the path watcher.
@@ -1475,9 +1511,7 @@ impl State {
             self.scheduled_holepunch = None;
         }
 
-        if conn_state.nominated.is_some()
-            || (conn_state.fast_failover && !conn_state.is_client && conn_state.paths.len() > 1)
-        {
+        if conn_state.nominated.is_some() {
             let _ = path.set_status(PathStatus::Backup);
         } else {
             self.set_path_status(conn_id, conn_state.fast_failover, path, &network_path);

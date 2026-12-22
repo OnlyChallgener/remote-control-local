@@ -400,3 +400,33 @@ fn mild_random_loss_with_cohort_skew_does_not_trigger_undersupplied() {
     });
     assert_eq!(l.signal(at), PathSignal::NoEvidence);
 }
+
+#[test]
+fn sustained_high_rtt_mild_loss_without_rtx_saves_enters_repair() {
+    let t = Instant::now();
+    let mut l = ByteLedger::new(1, 20_000_000, t, TICK);
+    l.observe(DeliverySample {
+        at: t, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
+        report: Report { path_epoch: 1, ..Default::default() },
+    });
+    // High-RTT link where RTX misses FRAME_DEADLINE (repaired_on_time stays 0),
+    // yet 3% random loss keeps dropping frames across 3+ consecutive windows.
+    for i in 1..=4u32 {
+        let at = t + TICK * i;
+        l.observe(DeliverySample {
+            at,
+            sent_shard_bytes: 30_000 * u64::from(i),
+            offered_frames: 6 * u64::from(i),
+            repaired_on_time: 0,
+            report: Report {
+                path_epoch: 1,
+                rx_bytes: 29_000 * u64::from(i),
+                valid_frames: 5 * u64::from(i),
+                shards_expected: 100,
+                shards_received: 97,
+                ..Default::default()
+            },
+        });
+    }
+    assert_eq!(l.signal(t + TICK * 4), PathSignal::Repair { missing: 3, expected: 100 });
+}

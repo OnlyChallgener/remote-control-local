@@ -460,7 +460,30 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         },
+        super::WM_APP_FIT_PICTURE => super::placement::fit_normal_on_ui(hwnd),
+        WM_SIZING => {
+            if let Some(r) = unsafe { (lparam.0 as *mut RECT).as_mut() } {
+                if let Some(fit)=super::placement::aspect_rect(hwnd,*r,super::aspect::Resize::Drag(wparam.0 as u32)) {
+                    *r=fit;
+                    return LRESULT(1);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) };
+        }
+        WM_ENTERSIZEMOVE => {
+            super::ui_ctx().local.moving_window.set(true);
+            return unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) };
+        }
+        WM_EXITSIZEMOVE => {
+            super::ui_ctx().local.moving_window.set(false);
+            super::request_picture_fit();
+            return unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) };
+        }
         WM_SIZE => {
+            let special = matches!(wparam.0 as u32,SIZE_MAXIMIZED|SIZE_MINIMIZED);
+            if super::ui_ctx().local.was_non_normal.replace(special) && wparam.0==SIZE_RESTORED as usize {
+                super::request_picture_fit();
+            }
             game_mouse::stop("window size");
             if wparam.0 == SIZE_MINIMIZED as usize {
                 crate::toolbar::dismiss();
@@ -485,6 +508,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_DISPLAYCHANGE => {
             game_mouse::stop("display change");
+            super::request_picture_fit();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -502,6 +526,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_DPICHANGED => {
             game_mouse::stop("DPI change");
+            super::ui_ctx().local.normal_fit_box.set(None);
             unsafe {
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -515,6 +540,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 );
             }
             place_picture(hwnd);
+            super::request_picture_fit();
             invalidate_caption(hwnd);
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);

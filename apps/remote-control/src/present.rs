@@ -42,7 +42,7 @@ use crate::{
     decode::Picture,
     gpu::Gpu,
     torgb::ToRgb,
-    view_scale::{self, Layout, ViewMode},
+    view_scale::{self, Layout},
     vp::{self, Vp},
 };
 
@@ -382,7 +382,7 @@ impl Presenter {
                         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     )
                     .context("ResizeBuffers")?;
-                view_scale::unpublish(self.hwnd);
+                view_scale::viewport_changed(self.hwnd);
                 self.size = now;
             }
             if !self.wait_ready(100) {
@@ -439,7 +439,7 @@ impl Presenter {
                 return Ok(false);
             }
         };
-        if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, layout.rect, self.size, layout.mode == ViewMode::Native) {
+        if let Err(e) = shader.draw_target(gpu, pic, stream, rtv, layout.rect, self.size) {
             if gpu.is_warp { return Err(e.context("WARP picture shader")); }
             if !crate::gpu::route_rejected(&e) { return Err(e); }
             crate::log!("picture shader: {e:#}; the video processor draws");
@@ -488,7 +488,7 @@ impl Presenter {
             return false;
         }
         let raw = raw_client_size(self.hwnd);
-        raw.0 > 0 && raw.1 > 0 && ((raw.0 as u32, raw.1 as u32) != self.size || view_scale::needs_redraw(self.hwnd))
+        raw.0 > 0 && raw.1 > 0 && ((raw.0 as u32, raw.1 as u32) != self.size || view_scale::needs_present(self.hwnd))
     }
 }
 

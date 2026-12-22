@@ -354,6 +354,12 @@ impl std::fmt::Display for WgcOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("WGC open") }
 }
 
+fn observe_absence(sh: &PipeShared, absent: bool) {
+    if sh.absence.lock().unwrap().observe(absent, Instant::now()) {
+        sh.hint_changed.notify_one();
+    }
+}
+
 fn capture_changed(sh: &PipeShared, generation: u64) -> bool {
     !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed)
         || crate::monitors::switch_pending(&sh.monitors) || sh.target_window_changed.load(Ordering::Acquire)
@@ -717,6 +723,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             display_wake_attempts = 0;
             private_blocked = None;
             previous = generation;
+            observe_absence(&sh, false);
         }
         let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
             &mut previous_desktop, &mut parked, &mut generation, &mut private_blocked,
@@ -764,16 +771,21 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0;
         let rdp = full_display_restricted && crate::desktop::active_rdp_session();
         let blocked_desktop = rdp || (full_display_restricted && !crate::desktop::user_desktop_shown());
-        if recovery.wait_for_output(exact || overlay_active(&sh), &e, blocked_desktop) {
+        let waiting = recovery.wait_for_output(exact || overlay_active(&sh), &e, blocked_desktop);
+        if !waiting { observe_absence(&sh, false); }
+        if waiting {
             if blocked_desktop { recovery.blocked_wait = true; }
-            if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
+            if no_display && !sh.no_display.swap(true, Ordering::AcqRel) {
                 log!("capture: no display attached; waiting for an output");
                 let _ = info.send(crate::monitors::message(&sh.monitors));
             }
+            // A remote session can temporarily own the only display. Never
+            // count that time towards a local headless interval.
+            let console_absent = no_display && !rdp && !crate::desktop::active_rdp_session();
+            observe_absence(&sh, console_absent && sh.output.permits(generation));
             if no_display && display_wake_attempts < MAX_DISPLAY_WAKE_ATTEMPTS && now >= next_display_wake {
                 next_display_wake = now + Duration::from_millis(2500);
-                // The RDP wait above only checks restricted captures, not NoDisplay.
-                if !crate::desktop::active_rdp_session() {
+                if console_absent {
                     display_wake_attempts += 1;
                     if sh.read_only {
                         crate::power::request_display();
@@ -1471,6 +1483,9 @@ fn run_once(
     let other_retry = recovery.wgc_retry_target.is_none() && recovery.retry.is_some();
     let retry_target = if other_retry { sh.monitors.active_id() } else { None };
     let (output, rect, bind_receipt) = crate::monitors::open_snapshot(&sh.monitors, cached_gpu, snapshot.take())?;
+    // A successful selection ends this absence even if capture has to reopen.
+    // Keep the actual input guard until the verified capture path below.
+    observe_absence(sh, false);
     if let Some(blocked) = private_blocked.take() {
         if !sh.output.resume_verified(blocked, true) {
             return Ok(());
@@ -1497,8 +1512,8 @@ fn run_once(
     let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
         users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
     recovery.prepare_wgc(wgc_target.as_ref(), &display_name)?;
-    sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
+    sh.no_display.store(false, Ordering::Release);
     let _ = info.send(snapshot);
     let mut backend = if !exact && target_hwnd != 0 && users_desktop {
         if !crate::winlist::is_window_capturable(target_hwnd) {
@@ -1700,11 +1715,15 @@ fn stream(
             r => r?,
         }};
     }
+    let create_bps = if quirks.dies { start_bps } else { max_bps };
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
-        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444));
+        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
+    if !quirks.dies && start_bps < max_bps {
+        let _ = enc.set_bitrate(start_bps);
+    }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
         // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         probe = None;
@@ -2441,7 +2460,12 @@ fn stream(
         }
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        if e.data.is_empty() { continue; }
+        if e.data.is_empty() {
+            if e.key {
+                sh.want_key.store(true, Ordering::Release);
+            }
+            continue;
+        }
         if announce_444 {
             let _ = info.send(info_msg(&enc, can444, max_bps));
             announce_444 = false;

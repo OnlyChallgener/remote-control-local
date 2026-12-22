@@ -89,10 +89,16 @@ pub(crate) async fn dispatch(
                         let _ = recv.stop(0u32.into());
                         return;
                     };
-                    if let Some((header, payload)) = read_keyframe_stream(&mut recv).await {
-                        let _ = tx.send(RxEvent::Keyframe { header, payload });
-                    } else {
-                        let _ = recv.stop(0u32.into());
+                    match read_keyframe_stream(&mut recv).await {
+                        Ok((header, payload)) => {
+                            let _ = tx.send(RxEvent::Keyframe { header, payload });
+                        }
+                        Err(epoch) => {
+                            let _ = recv.stop(0u32.into());
+                            if let Some(epoch) = epoch && conn.close_reason().is_none() {
+                                let _ = tx.send(RxEvent::RestartEpoch(Some(epoch)));
+                            }
+                        }
                     }
                 }
                 StreamKind::Unknown(other) => {

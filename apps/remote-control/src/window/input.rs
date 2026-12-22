@@ -415,28 +415,15 @@ fn client_rect(hwnd: HWND) -> Option<RECT> {
     (c.right > 0 && c.bottom > 0).then_some(c)
 }
 
-fn map_point(p: POINT, r: RECT, exact_stream: Option<(u32, u32)>) -> Option<(u16, u16)> {
+fn map_point(p: POINT, r: RECT) -> Option<(u16, u16)> {
     if outside(p.x, p.y, r) {
         return None;
     }
+    // The Windows injector floors the wire value. Round upwards so a pixel in a
+    // same-sized fitted frame still targets that exact pixel on the peer.
     let norm = |v: i32, a: i32, b: i32| -> u16 {
-        let span = i64::from(b - a - 1).max(1);
-        ((i64::from(v - a) * 65535) / span) as u16
+        ((v - a) as u64 * 65535).div_ceil((b - a - 1).max(1) as u64) as u16
     };
-    if let Some((sw, sh)) = exact_stream {
-        // In a pixel mode every pixel in one replication block selects the
-        // same decoded texel. Round up on the wire: the Windows injector
-        // rounds down when mapping normalized coordinates to host pixels.
-        let pixel = |offset: i32, span: i32, source: u32| -> u16 {
-            let step = u64::from(source);
-            let source_pixel = (offset as u64 * step) / span as u64;
-            (source_pixel * 65535).div_ceil(step.saturating_sub(1).max(1)) as u16
-        };
-        return Some((
-            pixel(p.x - r.left, r.right - r.left, sw),
-            pixel(p.y - r.top, r.bottom - r.top, sh),
-        ));
-    }
     Some((norm(p.x, r.left, r.right), norm(p.y, r.top, r.bottom)))
 }
 
@@ -445,7 +432,7 @@ fn map_point(p: POINT, r: RECT, exact_stream: Option<(u32, u32)>) -> Option<(u16
 pub(super) fn to_stream(pic: HWND, p: POINT) -> Option<(u16, u16)> {
     let c = client_rect(pic)?;
     let layout = view_scale::current(pic, (c.right as u32, c.bottom as u32))?;
-    map_point(p, layout.rect, (layout.mode != view_scale::ViewMode::Fit).then_some(layout.stream))
+    map_point(p, layout.rect)
 }
 
 pub(super) fn screen_point_in_picture(pic: HWND, mut p: POINT) -> bool {
@@ -969,10 +956,10 @@ mod tests {
     }
 
     #[test]
-    fn centered_native_picture_maps_pixels_not_margins() {
+    fn fitted_picture_maps_pixels_not_margins() {
         use super::{POINT, map_point};
         let r = RECT { left: 960, top: 540, right: 2880, bottom: 1620 };
-        let map = |x, y| map_point(POINT { x, y }, r, Some((1920, 1080)));
+        let map = |x, y| map_point(POINT { x, y }, r);
         assert_eq!(map(960, 540), Some((0, 0)));
         assert_eq!(map(2879, 1619), Some((65535, 65535)));
         for (x, y) in [(959, 540), (2880, 800), (1200, 539), (1200, 1620)] {
@@ -981,13 +968,13 @@ mod tests {
     }
 
     #[test]
-    fn native_pixel_hits_the_correct_offset_desktop_on_windows() {
+    fn fitted_pixel_hits_the_correct_offset_desktop_on_windows() {
         use super::{POINT, map_point};
         let r = RECT { left: 960, top: 540, right: 2880, bottom: 1620 };
         let host = RECT { left: -1920, top: -100, right: 0, bottom: 980 };
         for (target_x, target_y) in [(0, 0), (1, 1), (320, 321), (1919, 1079)] {
             let p = POINT { x: r.left + target_x, y: r.top + target_y };
-            let (x, y) = map_point(p, r, Some((1920, 1080))).unwrap();
+            let (x, y) = map_point(p, r).unwrap();
             assert_eq!(
                 crate::inject::stream_to_desktop(&host, x, y),
                 (host.left + target_x, host.top + target_y),
@@ -999,7 +986,7 @@ mod tests {
     fn one_pixel_axis_remains_clickable_without_division_by_zero() {
         use super::{POINT, map_point};
         let r = RECT { left: 14, top: 0, right: 15, bottom: 300 };
-        assert_eq!(map_point(POINT { x: 14, y: 299 }, r, Some((1, 300))), Some((0, 65535)));
+        assert_eq!(map_point(POINT { x: 14, y: 299 }, r), Some((0, 65535)));
     }
 
     #[test]

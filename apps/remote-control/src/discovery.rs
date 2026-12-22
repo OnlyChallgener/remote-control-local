@@ -96,6 +96,31 @@ pub(crate) fn is_virtual_adapter_label(label: &str) -> bool {
         || name.strip_prefix("bridge").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Guest Ethernet and externally bridged vEthernet can be the VM's only real
+/// uplink. Only Windows VM Ethernet labels with a routed gateway may override
+/// the conservative local-bridge filter. A VPN, host-only net, or container
+/// bridge must not masquerade as a directly connected physical LAN.
+pub(crate) fn is_gateway_vm_ethernet_label(label: &str) -> bool {
+    let l = label.to_ascii_lowercase();
+    let local_only = ["host-only", "host only", "vmnet", "vboxnet", "wsl", "docker",
+        "default switch", "internal switch", "private switch"];
+    !local_only.iter().any(|s| l.contains(s))
+        && ["hyper-v", "vethernet", "vmware", "virtualbox"].iter().any(|s| l.contains(s))
+}
+
+pub(crate) fn local_only_bridge(label: &str, has_gateway: bool) -> bool {
+    is_virtual_adapter_label(label)
+        && !(cfg!(windows) && has_gateway && is_gateway_vm_ethernet_label(label))
+}
+
+/// Keep address families separate: an IPv6 gateway does not imply IPv4 egress.
+pub(crate) fn gateway_families(i: &netdev::Interface) -> [bool; 2] {
+    i.gateway.as_ref().map_or([false; 2], |g| [
+        g.ipv4.iter().any(|a| !a.is_unspecified() && !a.is_loopback()),
+        g.ipv6.iter().any(|a| !a.is_unspecified() && !a.is_loopback()),
+    ])
+}
+
 /// Known virtual LAN / overlay VPN brands (ZeroTier, Tailscale, EasyTier, etc.).
 pub(crate) fn virtual_lan_brand(label_lower: &str) -> Option<&'static str> {
     const BRANDS: [(&str, &str); 7] = [
@@ -199,7 +224,7 @@ pub(crate) fn interface_label(i: &netdev::Interface) -> String {
 }
 
 pub(crate) fn interface_rank(label: &str, if_type: netdev::interface::types::InterfaceType, has_gateway: bool) -> u8 {
-    if is_virtual_adapter_label(label) || is_overlay_or_tun_adapter(label, if_type) {
+    if local_only_bridge(label, has_gateway) || is_overlay_or_tun_adapter(label, if_type) {
         2
     } else if has_gateway {
         0
@@ -240,6 +265,25 @@ pub(crate) fn usable_ipv4(addr: Ipv4Addr) -> bool {
         assert_eq!(interface_rank("Mihomo Meta", InterfaceType::Tunnel, true), 2);
     }
 
+#[cfg(all(test, windows))]
+#[test]
+fn windows_vm_gateway_is_a_lan_uplink_but_host_only_and_tunnels_are_not() {
+    use netdev::interface::types::InterfaceType::{Ethernet, Tunnel};
+    for label in ["Ethernet Microsoft Hyper-V Network Adapter", "Ethernet VMware VMXNET3 Ethernet Adapter",
+                  "vEthernet (External)", "Ethernet VirtualBox Ethernet Adapter"] {
+        assert!(!local_only_bridge(label, true), "{label}");
+        assert!(local_only_bridge(label, false), "{label}");
+        assert_eq!(interface_rank(label, Ethernet, true), 0, "{label}");
+    }
+    for label in ["VMware Network Adapter VMnet8", "VirtualBox Host-Only Ethernet Adapter",
+                  "vEthernet (WSL)", "vEthernet (Default Switch)", "docker0", "virbr0"] {
+        assert!(local_only_bridge(label, true), "{label}");
+        assert_eq!(interface_rank(label, Ethernet, true), 2, "{label}");
+    }
+    assert_eq!(interface_rank("Tailscale Tunnel", Tunnel, true), 2);
+    assert_eq!(interface_rank("Ethernet Red Hat VirtIO Ethernet Adapter", Ethernet, true), 0);
+}
+
 /// This computer's IPv4 networks: `(own address, broadcast address, priority rank)`.
 /// Lower rank wins when the same peer answers on multiple interfaces:
 /// `0` = physical with default gateway, `1` = other non-virtual, `2` = virtual/VM.
@@ -250,7 +294,7 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
             continue;
         }
         let label = interface_label(&i);
-        let rank = interface_rank(&label, i.if_type, i.gateway.is_some());
+        let rank = interface_rank(&label, i.if_type, gateway_families(&i)[0]);
         for n in &i.ipv4 {
             if n.prefix_len() < 32 && usable_ipv4(n.addr()) {
                 v.push((n.addr(), n.broadcast(), rank));

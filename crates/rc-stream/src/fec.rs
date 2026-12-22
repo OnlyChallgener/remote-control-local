@@ -323,6 +323,7 @@ pub struct Assembler {
     retired_floor: Option<u32>,
     linger: Duration,
     pending: Report,
+    expected_epoch: Option<u64>,
     pool: Arc<SlabPool>,
     decoder: Option<ReedSolomonDecoder>,
     expired: Vec<u32>,
@@ -336,7 +337,7 @@ impl Assembler {
     pub fn new(linger: Duration) -> Self {
         Assembler {
             frames: HashMap::new(), retired: HashSet::new(), newest_retired: 0, retired_floor: None, linger,
-            pending: Report::default(), pool: Arc::default(), decoder: None, expired: Vec::new(),
+            pending: Report::default(), expected_epoch: None, pool: Arc::default(), decoder: None, expired: Vec::new(),
         }
     }
 
@@ -359,8 +360,24 @@ impl Assembler {
         self.pending.path_epoch
     }
 
-    /// Only the path owner changes generation; a late datagram must never switch it back.
+    pub fn accepts_path_epoch(&self, epoch: u64) -> bool {
+        epoch == self.pending.path_epoch || self.expected_epoch == Some(epoch)
+    }
+
+    /// Prepare to accept datagrams stamped with `epoch` as soon as the host switches,
+    /// avoiding a 1-RTT silent drop window before `PathEpochAck` returns.
+    pub fn expect_path_epoch(&mut self, epoch: u64) {
+        self.expected_epoch = (epoch > self.pending.path_epoch).then_some(epoch);
+    }
+
+    /// Only the path owner changes generation; a late datagram or delayed ack must never switch it back.
     pub fn set_path_epoch(&mut self, epoch: u64) {
+        if epoch < self.pending.path_epoch {
+            return;
+        }
+        if self.expected_epoch.is_none_or(|e| e <= epoch) {
+            self.expected_epoch = None;
+        }
         if epoch != self.pending.path_epoch {
             self.frames.clear();
             self.retired.clear();
@@ -387,7 +404,11 @@ impl Assembler {
     /// Attributes the packet strictly by the `path_epoch` stamped in its wire header.
     pub fn push(&mut self, datagram: &[u8], now: Instant) -> Option<Completed> {
         let (h, body) = ShardHeader::parse(datagram)?;
-        if u64::from(h.path_epoch) != self.pending.path_epoch || self.is_retired(h.frame) {
+        let pkt_epoch = u64::from(h.path_epoch);
+        if self.expected_epoch == Some(pkt_epoch) {
+            self.set_path_epoch(pkt_epoch);
+        }
+        if pkt_epoch != self.pending.path_epoch || self.is_retired(h.frame) {
             return None;
         }
         let resent = datagram[0] == T_SHARD_RESENT;
@@ -917,5 +938,37 @@ mod tests {
         let c3 = out3.expect("recovery after malformed shard succeeds");
         assert!(c3.recovered);
         assert_eq!(c3.data, data3);
+    }
+
+    #[test]
+    fn expect_path_epoch_accepts_new_epoch_immediately_without_ack_drop() {
+        let now = Instant::now();
+        let mut a = Assembler::new(Duration::from_millis(100));
+        let mut enc = FrameEncoder::new();
+
+        // Receive an initial frame on epoch 0.
+        let data1 = frame_bytes(100);
+        let layout1 = ShardLayout::new(data1.len(), 1200);
+        let pkts1 = enc.encode_frame_parts_with_layout(1, 0, &[], &data1, layout1);
+        let c1 = a.push(&pkts1[0], now).expect("epoch 0 frame decodes");
+        assert_eq!(c1.frame, 1);
+
+        // Viewer announces PathEpoch(1) and pre-registers it before PathEpochAck returns.
+        a.expect_path_epoch(1);
+
+        // An unexpected epoch 2 packet is still dropped.
+        let data_bad = frame_bytes(100);
+        let layout_bad = ShardLayout::new(data_bad.len(), 1200);
+        let pkts_bad = enc.encode_frame_parts_with_layout(2, 2, &[], &data_bad, layout_bad);
+        assert!(a.push(&pkts_bad[0], now).is_none());
+
+        // Host immediately sends frame 2 on epoch 1; viewer accepts it without waiting for PathEpochAck.
+        let data2 = frame_bytes(120);
+        let layout2 = ShardLayout::new(data2.len(), 1200);
+        let pkts2 = enc.encode_frame_parts_with_layout(2, 1, &[], &data2, layout2);
+        let c2 = a.push(&pkts2[0], now).expect("expected epoch 1 frame decodes immediately");
+        assert_eq!(c2.frame, 2);
+        assert_eq!(c2.data, data2);
+        assert_eq!(a.path_epoch(), 1);
     }
 }

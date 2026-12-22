@@ -111,6 +111,11 @@ const MAX_HW_DECODE_FAILS: u32 = 5;
 #[cfg(windows)]
 #[derive(Default)]
 struct DecodeState {
+    // A transform that buffered input can return pixels from that input on a
+    // later decode. Don't credit such output to a key in a different chain.
+    buffered_chain: Option<(u64, u32)>,
+    reader: u64,
+    empty_keys: u32,
     prefer_software: bool,
     reject_444: bool,
     use_warp: bool,
@@ -145,7 +150,24 @@ impl DecodeState {
         Ok(())
     }
 
+    fn begin_batch(&mut self, reader: u64) {
+        if self.reader != reader {
+            self.reader = reader;
+            self.empty_keys = 0;
+            self.hw_decode_fails = 0;
+        }
+    }
+
+    fn empty_key(&mut self, caps: &watch::Sender<u8>, hevc444: bool) {
+        self.empty_keys += 1;
+        if self.empty_keys >= MAX_HW_DECODE_FAILS && !self.prefer_software {
+            self.empty_keys = 0;
+            self.downgrade(caps, hevc444);
+        }
+    }
+
     fn note_decode_ok(&mut self) {
+        self.empty_keys = 0;
         self.init_fails = 0;
         self.hw_decode_fails = 0;
     }
@@ -183,29 +205,45 @@ impl DecodeState {
 #[allow(clippy::too_many_arguments)]
 fn decode_batch(
     batch: &mut Vec<Delivered>,
+    feedback: &crate::video_rx::BatchFeedback,
     sh: &Shared,
     gpu: &Gpu,
     pres: &mut Option<Presenter>,
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
-    last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
 ) -> Option<FrameCandidate> {
     // FrameQueue::take_wait_into drains a whole batch; a keyframe, if present, is first.
     let mut newest = None;
+    if state.reader != feedback.generation {
+        *dec = None;
+        state.buffered_chain = None;
+        state.begin_batch(feedback.generation);
+    }
     for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
         // Datagrams from the previous codec may arrive after SetCodec.
-        if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) { continue; }
+        if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) {
+            // A rejected key cannot later produce a picture; recover on its original reader now.
+            if f.header.key {
+                feedback.send(rc_viewer::video_rx::RxEvent::DecodeFailed { epoch: f.epoch });
+            }
+            continue;
+        }
         if size.0 == 0 || size.1 == 0 {
             sh.render.lock().unwrap().errors += 1;
             newest = Some(FrameCandidate::InvalidDimensions { epoch: f.epoch });
             continue;
         }
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
+        let chain = (feedback.generation, f.epoch);
+        if f.header.key && state.buffered_chain.is_some_and(|previous| previous != chain) {
+            *dec = None;
+            state.buffered_chain = None;
+        }
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
             if !f.header.key {
-                maybe_request_key(sh, last_key_req, Instant::now());
+                feedback.send(rc_viewer::video_rx::RxEvent::InvalidFrame { epoch: f.epoch });
                 continue;
             }
             if let Some(reason) = gpu.device_removed_reason() {
@@ -234,7 +272,10 @@ fn decode_batch(
                             size.1
                         );
                         state.downgrade(&sh.caps, f.header.hevc && f.header.yuv444);
-                        if f.header.hevc { break; }
+                        if f.header.hevc {
+                            feedback.send(rc_viewer::video_rx::RxEvent::DecodeFailed { epoch: f.epoch });
+                            break;
+                        }
                         Decoder::new_software(gpu, size.0, size.1, Codec::H264)
                             .map_err(|e| e.context(format!("hardware: {hw_err:#}; software")))
                     }
@@ -260,7 +301,7 @@ fn decode_batch(
                     if state.init_fails >= MAX_DECODER_INIT_FAILS {
                         break;
                     }
-                    maybe_request_key(sh, last_key_req, Instant::now());
+                    feedback.send(rc_viewer::video_rx::RxEvent::DecodeFailed { epoch: f.epoch });
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -279,7 +320,7 @@ fn decode_batch(
                 }
                 state.note_decode_ok();
                 if f.header.key {
-                    send_rx_event(sh, rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
+                    feedback.send(rc_viewer::video_rx::RxEvent::KeyDecoded { epoch: f.epoch, frame: f.frame });
                 }
                 crate::trace::mark(f.frame, "decoded", None);
                 let mut rs = sh.render.lock().unwrap();
@@ -289,7 +330,13 @@ fn decode_batch(
                     pic, size, complete_at: f.complete_at, host_us: f.header.host_us, frame: f.frame,
                 }));
             }
-            Ok(None) => {}
+            Ok(None) => {
+                state.buffered_chain = Some(chain);
+                if f.header.key {
+                    state.empty_key(&sh.caps, f.header.hevc && f.header.yuv444);
+                    feedback.send(rc_viewer::video_rx::RxEvent::KeyNoOutput { epoch: f.epoch, frame: f.frame });
+                }
+            }
             Err(e) => {
                 log!("decode: {e:#}");
                 sh.render.lock().unwrap().errors += 1;
@@ -301,12 +348,18 @@ fn decode_batch(
                     state.needs_rebuild = true;
                     break;
                 }
+                feedback.send(rc_viewer::video_rx::RxEvent::DecodeFailed { epoch: f.epoch });
                 if e.is::<crate::decode::AyuvUnavailable>() {
                     state.downgrade(&sh.caps, true);
                     break;
                 }
-                state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444);
-                maybe_request_key(sh, last_key_req, Instant::now());
+                if state.prefer_software && f.header.key {
+                    state.empty_key(&sh.caps, false);
+                } else {
+                    state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444);
+                }
+                // Discard dependent frames from the rejected chain.
+                break;
             }
         }
     }
@@ -430,13 +483,19 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
     let mut batch = Vec::new();
     let mut more = Vec::new();
     while !sh.quit.load(Ordering::Relaxed) {
+        if dstate.prefer_software && dstate.empty_keys >= MAX_HW_DECODE_FAILS {
+            if frames.is_current(dstate.reader) && !sh.reconnecting.load(Ordering::Acquire) {
+                bail!("{}", tr("视频解码器连续未输出关键帧", "Video decoder repeatedly produced no keyframe image"));
+            }
+            dstate.empty_keys = 0;
+        }
         if std::mem::take(&mut dstate.discard_picture) {
             dec = None;
             last = None;
             pending_present = false;
             *sh.last_picture.lock().unwrap() = None;
+            // The failed batch already scheduled recovery on its own reader.
             pres.as_mut().expect("present above").clear_cache();
-            maybe_request_key(sh, &mut last_key_req, Instant::now());
         }
         let now = current_epoch();
         if epoch != now {
@@ -520,9 +579,9 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
+        let Some(feedback) = frames.take_with_feedback(Duration::from_millis(50), &mut batch) else {
             break;
-        }
+        };
         if epoch & 1 != 0 || current_epoch() != epoch {
             continue;
         }
@@ -555,12 +614,12 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
         if !batch.is_empty() {
             newest = decode_batch(
                 &mut batch,
+                &feedback,
                 sh,
                 &gpu,
                 &mut pres,
                 &mut dec,
                 last.as_ref().map(|l| l.1),
-                &mut last_key_req,
                 &mut dstate,
             );
             if dstate.needs_rebuild || dstate.discard_picture || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
@@ -576,11 +635,13 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             last = None;
             pending_present = false;
             *sh.last_picture.lock().unwrap() = None;
-            send_rx_event(sh, rc_viewer::video_rx::RxEvent::InvalidFrame { epoch: rejected });
+            feedback.send(rc_viewer::video_rx::RxEvent::InvalidFrame { epoch: rejected });
             continue;
         }
         if let Some(FrameCandidate::Picture(mut f)) = newest {
-            if minimized {
+            // Video may beat the recovery hint on the independent control stream.
+            // Keep the fresh frame pending even if the desktop becomes idle.
+            if minimized || window::no_display() {
                 last = Some((f.pic, f.size));
                 pending_present = true;
                 continue;
@@ -591,16 +652,16 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 continue;
             }
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
-            if frames.take_wait_into(Duration::ZERO, &mut more)
+            if let Some(more_feedback) = frames.take_with_feedback(Duration::ZERO, &mut more)
                 && !more.is_empty()
                 && let Some(n) = decode_batch(
                     &mut more,
+                    &more_feedback,
                     sh,
                     &gpu,
                     &mut pres,
                     &mut dec,
                     last.as_ref().map(|l| l.1),
-                    &mut last_key_req,
                     &mut dstate,
                 )
             {
@@ -611,7 +672,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                         last = None;
                         pending_present = false;
                         *sh.last_picture.lock().unwrap() = None;
-                        send_rx_event(sh, rc_viewer::video_rx::RxEvent::InvalidFrame { epoch: rejected });
+                        more_feedback.send(rc_viewer::video_rx::RxEvent::InvalidFrame { epoch: rejected });
                         continue;
                     }
                 }
@@ -650,7 +711,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 }
             }
             last = Some((f.pic, f.size));
-        } else if !minimized
+        } else if !minimized && !window::no_display()
             && let Some((p, s)) = &last
             && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
@@ -844,6 +905,25 @@ mod tests {
         assert_eq!(*rx.borrow_and_update(), keep);
         assert!(!state.note_decode_err(&caps, false));
         assert!(!rx.has_changed().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn empty_keys_reset_on_picture_or_reader_and_bound_software_retries() {
+        let (caps, _rx) = watch::channel(CAN_HEVC);
+        let mut state = DecodeState::default();
+        state.begin_batch(1);
+        state.empty_key(&caps, false);
+        state.note_decode_ok();
+        assert_eq!(state.empty_keys, 0);
+        for _ in 1..MAX_HW_DECODE_FAILS { state.empty_key(&caps, false); }
+        state.begin_batch(2);
+        assert_eq!(state.empty_keys, 0);
+        for _ in 0..MAX_HW_DECODE_FAILS { state.empty_key(&caps, false); }
+        assert!(state.prefer_software);
+        assert_eq!(state.empty_keys, 0);
+        for _ in 0..MAX_HW_DECODE_FAILS { state.empty_key(&caps, false); }
+        assert_eq!(state.empty_keys, MAX_HW_DECODE_FAILS);
     }
 
     #[cfg(windows)]

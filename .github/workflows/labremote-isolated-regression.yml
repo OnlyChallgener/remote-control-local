@@ -1,0 +1,58 @@
+name: LabRemote isolated regression
+"on":
+  push:
+    branches: [codex/labremote-e7be06a-check-20261222]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 85
+    env:
+      RC_DISTRIBUTION: local
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and test shared Rust modules
+        run: cargo test --locked -p rc-net -p rc-proto -p rc-stream -p rc-viewer -- --test-threads=2
+      - name: Windows full regression on isolated runner
+        if: always()
+        run: cargo test --locked -p remote-control --bin remote-control -- --test-threads=2
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RC_DISTRIBUTION: local
+      NDK_VERSION: '27.2.12479018'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare Android SDK and Rust target
+        shell: bash
+        run: |
+          (set +o pipefail; yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-35" "build-tools;35.0.0")
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          cargo install cargo-ndk --locked --version 4.1.2
+      - name: Compile Android ARM64 native bridge
+        shell: bash
+        run: |
+          cargo ndk -t arm64-v8a -P 29 -o "$RUNNER_TEMP/check-jni" build --profile android-dist --locked -p rc-android
+          install -D -m 0644 "$RUNNER_TEMP/check-jni/arm64-v8a/librc_android.so" apps/rc-android/app/src/main/jniLibs/arm64-v8a/librc_android.so
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+      - name: Android JVM regression
+        shell: bash
+        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest

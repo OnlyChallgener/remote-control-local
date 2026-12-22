@@ -266,6 +266,7 @@ pub(super) fn show_quietly(hwnd: HWND, maximized: bool) {
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 if GetMonitorInfoW(mon, &mut mi).as_bool() {
                     let a = mi.rcWork;
+                    super::ui_ctx().local.quiet_maximized.set(true);
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOP),
@@ -297,6 +298,67 @@ pub(super) fn show_quietly(hwnd: HWND, maximized: bool) {
     }
 }
 
+/// Recheck on the owner thread. An actual Present or a system transition requests
+/// this, not every WM_SIZE, so SetWindowPos cannot feed back into an endless resize.
+pub(crate) fn request_picture_fit() {
+    let window = hwnd();
+    if !window.is_invalid() {
+        unsafe { let _ = PostMessageW(Some(window), super::WM_APP_FIT_PICTURE, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+pub(super) fn aspect_rect(hwnd: HWND, r: RECT, how: super::aspect::Resize) -> Option<RECT> {
+    use super::aspect::{constrain, Resize};
+    let ctx=super::ui_ctx();
+    let win=crate::window::current_instance();
+    let source=win.view_scale.lock().unwrap().source?;
+    unsafe {
+        if !super::aspect::may_fit(fullscreen(), IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool(),
+                                  super::no_display() || super::boss_hidden()) { return None; }
+        let mut outer=RECT::default();
+        let mut client=RECT::default();
+        GetWindowRect(hwnd,&mut outer).ok()?;
+        GetClientRect(hwnd,&mut client).ok()?;
+        if client.right<=0 || client.bottom<=0 { return None; }
+        // NCCALCSIZE removes the native top caption. Measure the actual invisible
+        // resize borders rather than adding the standard Win32 caption a second time.
+        let chrome=(outer.right-outer.left-client.right,
+                    outer.bottom-outer.top-client.bottom+caption_px(hwnd));
+        let mon=MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        let mut mi=MONITORINFO { cbSize:size_of::<MONITORINFO>() as u32,..Default::default() };
+        if !GetMonitorInfoW(mon,&mut mi).as_bool(){return None;}
+        if ctx.local.quiet_maximized.get() && outer == mi.rcWork && how==Resize::Fit {
+            return None; // non-activating maximization deliberately uses work-area bounds
+        }
+        let mut wanted=r;
+        let dims = super::aspect::fit_budget(ctx.local.normal_fit_box.get(), (r.right-r.left, r.bottom-r.top));
+        if how==Resize::Fit {
+            wanted.right=wanted.left.saturating_add(dims.0);
+            wanted.bottom=wanted.top.saturating_add(dims.1);
+        }
+        let dpi=GetDpiForWindow(hwnd).max(96);
+        let min=(windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXMINTRACK,dpi).max(MIN_SAVED_WIN_W),
+                 windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYMINTRACK,dpi).max(MIN_SAVED_WIN_H));
+        let result=constrain(wanted,mi.rcWork,chrome,min,source,how)?;
+        let applied = (result.right - result.left, result.bottom - result.top);
+        let budget = if how == Resize::Fit { dims } else { applied };
+        ctx.local.normal_fit_box.set(Some(super::aspect::FitBox { budget, applied }));
+        if how != Resize::Fit { ctx.local.quiet_maximized.set(false); }
+        Some(result)
+    }
+}
+
+pub(super) fn fit_normal_on_ui(hwnd: HWND) {
+    if super::ui_ctx().local.moving_window.get() { return; }
+    unsafe {
+        let mut outer=RECT::default();
+        if GetWindowRect(hwnd,&mut outer).is_err(){return;}
+        if let Some(r)=aspect_rect(hwnd,outer,super::aspect::Resize::Fit) && r!=outer {
+            let _=SetWindowPos(hwnd,None,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+    }
+}
+
 /// The picture fills the window below the title bar, or all of it in full screen.
 pub(super) fn place_picture(hwnd: HWND) {
     let pic = picture();
@@ -307,7 +369,13 @@ pub(super) fn place_picture(hwnd: HWND) {
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
         let top = if fullscreen() { 0 } else { caption_px(hwnd) };
-        let _ = MoveWindow(pic, 0, top, c.right, (c.bottom - top).max(1), true);
+        let height=(c.bottom - top).max(1);
+        let mut old = RECT::default();
+        if GetClientRect(pic,&mut old).is_ok() && (old.right,old.bottom)!=(c.right,height) {
+            crate::view_scale::viewport_changed(pic);
+            super::invalidate_absolute_position();
+        }
+        let _ = MoveWindow(pic, 0, top, c.right, height, true);
     }
     refresh_cursor(pic);
 }
@@ -358,6 +426,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                request_picture_fit();
                 log!("full screen off");
             }
             None => {

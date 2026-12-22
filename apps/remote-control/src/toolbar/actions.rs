@@ -960,11 +960,7 @@ fn part_at(st: &State, lp: LPARAM) -> Option<Part> {
 /// The 画面 menu's chip at a point in this window.
 fn chip_at(st: &State, lp: LPARAM) -> Option<Chip> {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
-    st.chips
-        .iter()
-        .find(|(_, r)| gdi::inside(r, x, y))
-        .map(|(c, _)| *c)
-        .filter(|c| !matches!(c, Chip::View(_)) || c.enabled(crate::view_scale::menu_state(st.owner)))
+    st.chips.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(c, _)| *c)
 }
 
 pub(super) fn slider_at(st: &State, lp: LPARAM) -> Option<(SliderId, RECT)> {
@@ -1435,11 +1431,7 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     return LRESULT(0);
                 }
                 let (chip, mon) = with(|s| {
-                    let chip = s
-                        .chip_pressed
-                        .take()
-                        .filter(|c| chip_at(s, lp) == Some(*c))
-                        .map(|c| (c, s.owner));
+                    let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
                     let mon = s
                         .mon_pressed
                         .take()
@@ -1448,8 +1440,8 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     (chip, mon)
                 })
                 .unwrap_or_default();
-                if let Some((c, owner)) = chip {
-                    c.choose(owner);
+                if let Some(c) = chip {
+                    c.choose();
                     changed();
                 } else if let Some(action) = mon {
                     if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {

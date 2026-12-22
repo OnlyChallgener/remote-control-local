@@ -12,8 +12,26 @@ use tokio::sync::mpsc;
 
 use crate::proto::Msg;
 
+type FeedbackTx = mpsc::UnboundedSender<video_rx::RxEvent>;
+
+/// Feedback for a drained batch goes to the reader that queued it, even if
+/// reconnect has since installed a new reader using the same epoch/frame IDs.
+#[derive(Default, Clone)]
+pub(crate) struct BatchFeedback {
+    pub(crate) generation: u64,
+    sender: Option<FeedbackTx>,
+}
+
+impl BatchFeedback {
+    pub(crate) fn send(&self, event: video_rx::RxEvent) {
+        if let Some(tx) = &self.sender { let _ = tx.send(event); }
+    }
+}
+
 #[derive(Default)]
 pub struct RxCounters {
+    generation: u64,
+    started: Option<Instant>,
     pub frames: u64,
     pub bytes: u64,
     /// Video shard bytes entering assembly (excludes audio/probe/keepalives).
@@ -35,6 +53,27 @@ pub struct RxCounters {
     largest: u16,
 }
 
+impl RxCounters {
+    fn begin(&mut self, generation: u64, now: Instant) {
+        *self = Self { generation, started: Some(now), ..Self::default() };
+    }
+
+    pub(crate) fn sample(&mut self, now: Instant) -> (Self, Duration) {
+        let interval = self.started.map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        let generation = self.generation;
+        let sample = std::mem::take(self);
+        self.begin(generation, now);
+        (sample, interval)
+    }
+
+    fn picture(&mut self, generation: u64, bytes: usize, recovered: bool) {
+        if generation != self.generation { return; }
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        self.recovered += recovered as u64;
+    }
+}
+
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
 /// resize / quit events wake the renderer immediately instead of waiting on a
 /// 30 ms `mpsc::recv_timeout`.
@@ -46,7 +85,7 @@ pub struct FrameQueue {
 
 #[derive(Default)]
 struct FrameQueueState {
-    generation: u64,
+    feedback: BatchFeedback,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
     woken: bool,
@@ -55,12 +94,13 @@ struct FrameQueueState {
 
 impl FrameQueue {
     /// Start a reader generation before spawning it. An aborted older reader may still be in push.
-    pub fn reset_generation(&self) -> u64 {
+    fn reset_generation(&self, sender: Option<FeedbackTx>) -> u64 {
         let mut s = self.inner.lock().unwrap();
-        s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
+        let generation = s.feedback.generation.checked_add(1).expect("reader generation exhausted");
+        s.feedback = BatchFeedback { generation, sender };
         s.first_idr = None;
         s.frames.clear();
-        s.generation
+        generation
     }
 
     /// Original completion time, even if another keyframe superseded the first before rendering.
@@ -72,9 +112,13 @@ impl FrameQueue {
         self.push_inner(None, f)
     }
 
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.inner.lock().unwrap().feedback.generation == generation
+    }
+
     fn push_inner(&self, generation: Option<u64>, f: Delivered) -> bool {
         let mut s = self.inner.lock().unwrap();
-        if s.closed || generation.is_some_and(|g| g != s.generation) {
+        if s.closed || generation.is_some_and(|g| g != s.feedback.generation) {
             return false;
         }
         if f.header.key {
@@ -103,6 +147,10 @@ impl FrameQueue {
     /// `Vec` capacity is reused across drains. Returns `false` once closed and empty.
     /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
     pub fn take_wait_into(&self, timeout: Duration, out: &mut Vec<Delivered>) -> bool {
+        self.take_with_feedback(timeout, out).is_some()
+    }
+
+    pub(crate) fn take_with_feedback(&self, timeout: Duration, out: &mut Vec<Delivered>) -> Option<BatchFeedback> {
         out.clear();
         let mut s = self.inner.lock().unwrap();
         if s.frames.is_empty() && !s.woken && !s.closed && !timeout.is_zero() {
@@ -111,10 +159,10 @@ impl FrameQueue {
         }
         s.woken = false;
         if s.frames.is_empty() && s.closed {
-            return false;
+            return None;
         }
         std::mem::swap(&mut s.frames, out);
-        true
+        Some(s.feedback.clone())
     }
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
@@ -134,13 +182,15 @@ pub fn run(
     frames: Arc<FrameQueue>,
     first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
-    rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
+    rx_events: Option<(FeedbackTx, mpsc::UnboundedReceiver<video_rx::RxEvent>)>,
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
     referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
 ) -> impl Future<Output = ()> {
-    let generation = frames.reset_generation();
+    let (feedback, rx_events) = rx_events.unzip();
+    let generation = frames.reset_generation(feedback);
+    counters.lock().unwrap().begin(generation, Instant::now());
     run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio, referee)
 }
 
@@ -167,7 +217,8 @@ async fn run_reader(
             let non_empty = !f.data.is_empty();
             if !frames.push_inner(Some(generation), f) { return FramePush::Closed; }
             if non_empty {
-                counters.lock().unwrap().ready_frames += 1;
+                let mut k = counters.lock().unwrap();
+                if k.generation == generation { k.ready_frames += 1; }
             }
             if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
             FramePush::Queued
@@ -180,7 +231,8 @@ async fn run_reader(
         || {
             let drop = sim.as_mut().is_some_and(|s| s.drop_next());
             if drop {
-                counters.lock().unwrap().sim_dropped += 1;
+                let mut k = counters.lock().unwrap();
+                if k.generation == generation { k.sim_dropped += 1; }
             }
             drop
         },
@@ -188,6 +240,7 @@ async fn run_reader(
             Sample::Shard(h, len) => {
                 {
                     let mut k = counters.lock().unwrap();
+                    if k.generation != generation { return; }
                     k.rx_shard_bytes += len as u64;
                     if (h.index == 0 || h.index == h.data) && h.data >= k.largest {
                         k.largest = h.data;
@@ -205,10 +258,7 @@ async fn run_reader(
                     crate::trace::value(frame, "host_us", host_us as i64);
                     crate::trace::value(frame, "bytes", bytes as i64);
                 }
-                let mut k = counters.lock().unwrap();
-                k.frames += 1;
-                k.bytes += bytes as u64;
-                k.recovered += recovered as u64;
+                counters.lock().unwrap().picture(generation, bytes, recovered);
             }
             Sample::Recovered(after, still) => crate::log!(
                 "video: key frame {} ms after the loss was noticed, picture still for {} ms",
@@ -230,6 +280,7 @@ async fn run_reader(
             } => {
                 {
                     let mut k = counters.lock().unwrap();
+                    if k.generation != generation { return; }
                     k.key_requests += key_requests;
                     k.lost += lost;
                     k.resend_asked += resend_asked;
@@ -279,6 +330,20 @@ mod tests {
     }
 
     #[test]
+    fn rate_window_resets_on_reader_change_and_ignores_old_bytes() {
+        let start = Instant::now();
+        let mut k = RxCounters::default();
+        k.begin(1, start);
+        k.picture(1, 999, false);
+        k.begin(2, start + Duration::from_secs(3));
+        k.picture(1, 999, false);
+        k.picture(2, 125000, false);
+        let (sample, elapsed) = k.sample(start + Duration::from_millis(3500));
+        assert_eq!((sample.bytes, sample.frames, elapsed), (125000, 1, Duration::from_millis(500)));
+        assert_eq!(k.sample(start + Duration::from_secs(4)).0.bytes, 0);
+    }
+
+    #[test]
     fn first_idr_is_recorded_at_ingress_before_superseding_keys_render() {
         let q = FrameQueue::default();
         let a = Instant::now();
@@ -297,9 +362,16 @@ mod tests {
     fn reconnect_discards_queued_frames_and_rejects_late_old_reader() {
         let q = FrameQueue::default();
         let t = Instant::now();
-        let old = q.reset_generation();
+        let (old_tx, mut old_ev) = mpsc::unbounded_channel();
+        let old = q.reset_generation(Some(old_tx));
         assert!(q.push_inner(Some(old), idr(1, t)));
-        let new = q.reset_generation();
+        let mut batch = vec![];
+        let feedback = q.take_with_feedback(Duration::ZERO, &mut batch).unwrap();
+        let (new_tx, mut new_ev) = mpsc::unbounded_channel();
+        let new = q.reset_generation(Some(new_tx));
+        feedback.send(video_rx::RxEvent::KeyNoOutput { epoch: 1, frame: 1 });
+        assert!(matches!(old_ev.try_recv(), Ok(video_rx::RxEvent::KeyNoOutput { epoch: 1, frame: 1 })));
+        assert!(new_ev.try_recv().is_err());
         assert!(!q.push_inner(Some(old), idr(2, t)));
         assert_eq!(q.first_idr_at(), None);
         assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());

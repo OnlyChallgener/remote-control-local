@@ -71,13 +71,14 @@ pub struct ByteLedger {
     evidence: Option<(Instant, PathSignal)>,
     recent_saved_until: Option<Instant>,
     recent_loss: Option<(Instant, u32, u32)>,
+    unrepaired_loss_streak: u8,
 }
 
 impl ByteLedger {
     pub fn new(epoch: u64, bps: u64, now: Instant, playout: Duration) -> Self {
         Self { epoch, bps, at: now, outstanding: 0, reserved_shards: 0, overhead: (1, 1), playout,
             parity: ParityBudget::new(playout.max(Duration::from_secs(1))), last: None, previous: None,
-            evidence: None, recent_saved_until: None, recent_loss: None }
+            evidence: None, recent_saved_until: None, recent_loss: None, unrepaired_loss_streak: 0 }
     }
 
     fn advance(&mut self, now: Instant) {
@@ -223,14 +224,21 @@ impl ByteLedger {
         let severe_loss = effective_loss
             .is_some_and(|(m, e)| e > 0 && u64::from(m).saturating_mul(10) >= u64::from(e));
         let mild_repair = !severe_gap && rx > 0 && w.d > 0.0;
+        if missing > 0 && !severe_loss && !severe_gap && valid < offered && saved == 0 {
+            self.unrepaired_loss_streak = self.unrepaired_loss_streak.saturating_add(1);
+        } else {
+            self.unrepaired_loss_streak = 0;
+        }
+        let sustained_unrepaired = self.unrepaired_loss_streak >= 3 && !severe_loss && !severe_gap && effective_loss.is_some();
         let sustained_undersupplied = prior_signal.is_some_and(|(until, s)| next.at <= until && matches!(s, PathSignal::Undersupplied { .. }))
             && severe_loss && severe_gap && valid < offered && w.d <= prev.d;
         if (severe_loss && w.s > prev.s && w.d <= prev.d && severe_gap && valid < offered && w.completion <= prev.completion)
             || sustained_undersupplied
         {
             self.recent_saved_until = None;
+            self.unrepaired_loss_streak = 0;
             self.evidence = Some((next.at + span.saturating_mul(2), PathSignal::Undersupplied { media_bps: (w.d * 8.0) as u64 }));
-        } else if fresh_repair
+        } else if (fresh_repair || sustained_unrepaired)
             && let Some((m, e)) = effective_loss
             && (improvement || steady_repair || sustained_repair || mild_repair)
         {

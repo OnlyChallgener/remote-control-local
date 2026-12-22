@@ -11,7 +11,6 @@ use crate::{
     gdi::{Canvas, rect, rgb},
     i18n::{is_en, tr},
     quality, theme,
-    view_scale::{self, ViewMode},
 };
 
 pub(super) struct Slider {
@@ -64,10 +63,10 @@ fn menu_footer() -> String {
 pub(super) fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
     let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
     let f = c.font(px(13), false);
-    menu_layout_with_dc(&c, f, px, true)
+    menu_layout_with_dc(&c, f, px)
 }
 
-pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32, local_view: bool) -> Menu {
+pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32) -> Menu {
     let auto = tr("自动", "Auto");
     let mut rows: Vec<(&'static str, Vec<(Chip, String)>)> = vec![
         (
@@ -89,18 +88,6 @@ pub(super) fn menu_layout_with_dc(c: &Canvas, f: HFONT, px: &dyn Fn(i32) -> i32,
                 .collect(),
         ),
     ];
-    if local_view {
-        rows.insert(
-            0,
-            (
-                tr("本地缩放", "Local scaling"),
-                vec![
-                    (Chip::View(ViewMode::Fit), tr("适应屏幕", "Fit").into()),
-                    (Chip::View(ViewMode::Native), tr("1:1 原始像素", "1:1 pixels").into()),
-                ],
-            ),
-        );
-    }
     // Only when both computers can (YUV 4:4:4: HEVC on the graphics cards of both).
     if matches!(quality::streaming(), Some((_, s)) if s.can444) {
         rows.push((
@@ -335,13 +322,11 @@ pub(super) fn paint_menu(
     }
     let q_choice = quality::choice();
     let a_choice = audio::config::choice();
-    let view = view_scale::menu_state(st.owner);
     let mut hits = Vec::new();
     for (chip, text, cr) in &m.chips {
         let cr = moved(cr, dx, dy);
-        let enabled = chip.enabled(view);
-        let on = enabled && chip.on(&q_choice, &a_choice, view.0);
-        let hot = enabled && st.chip_hover == Some(*chip);
+        let on = chip.on(&q_choice, &a_choice);
+        let hot = st.chip_hover == Some(*chip);
         let down = hot && st.chip_pressed == Some(*chip);
         let chip_r = (cr.bottom - cr.top) / 2;
         if glass {
@@ -366,11 +351,8 @@ pub(super) fn paint_menu(
             };
             c.round(&cr, chip_r, Some(rgb(fill)), if on { None } else { Some((rgb(pal.chip_edge), 1)) });
         }
-        let fg = if !enabled { pal.text3 } else if on { pal.chip_on_fg } else { pal.text };
-        c.text(&cr, text, f, rgb(fg), true);
-        if enabled {
-            hits.push((*chip, cr));
-        }
+        c.text(&cr, text, f, rgb(if on { pal.chip_on_fg } else { pal.text }), true);
+        hits.push((*chip, cr));
     }
     if glass {
         c.fill_alpha(

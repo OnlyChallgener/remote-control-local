@@ -1140,6 +1140,7 @@ const FRAME_QUEUE_CAP: usize = 8;
 
 struct FrameQueueState {
     frames: VecDeque<Delivered>,
+    reader: Option<mpsc::UnboundedSender<RxEvent>>,
     closed: bool,
 }
 
@@ -1156,15 +1157,22 @@ impl FrameQueue {
         Self {
             inner: Mutex::new(FrameQueueState {
                 frames: VecDeque::with_capacity(FRAME_QUEUE_CAP),
+                reader: None,
                 closed: false,
             }),
             cvar: std::sync::Condvar::new(),
         }
     }
 
-    fn push(&self, f: Delivered) -> FramePush {
+    fn bind(&self, tx: mpsc::UnboundedSender<RxEvent>) {
         let mut g = self.inner.lock().unwrap();
-        if g.closed {
+        g.frames.clear();
+        g.reader = Some(tx);
+    }
+
+    fn push(&self, tx: &mpsc::UnboundedSender<RxEvent>, f: Delivered) -> FramePush {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed || !g.reader.as_ref().is_some_and(|r| r.same_channel(tx)) {
             return FramePush::Closed;
         }
         if f.header.key {
@@ -1181,11 +1189,12 @@ impl FrameQueue {
         FramePush::Queued
     }
 
-    fn pop(&self) -> Option<Delivered> {
+    fn pop(&self) -> Option<(Delivered, mpsc::UnboundedSender<RxEvent>)> {
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some(f) = g.frames.pop_front() {
-                return Some(f);
+                // Capture the feedback route before the platform callback can block.
+                return Some((f, g.reader.as_ref()?.clone()));
             }
             if g.closed {
                 return None;
@@ -1195,7 +1204,9 @@ impl FrameQueue {
     }
 
     fn clear(&self) {
-        self.inner.lock().unwrap().frames.clear();
+        let mut g = self.inner.lock().unwrap();
+        g.frames.clear();
+        g.reader = None;
     }
 
     fn close(&self) {
@@ -1233,6 +1244,7 @@ async fn accept_uni_loop(
     let mut children = tokio::task::JoinSet::new();
     while let Ok(mut recv) = conn.accept_uni().await {
         while children.try_join_next().is_some() {}
+        let conn_c = conn.clone();
         let audio_tx = audio_tx.clone();
         let audio_runtime = audio_runtime.clone();
         let aux_in_tx = aux_in_tx.clone();
@@ -1250,8 +1262,14 @@ async fn accept_uni_loop(
                     crate::audio::recv_bounded_lossless(recv, audio_tx, audio_runtime, audio_gen).await
                 }
                 STREAM_KEYFRAME => {
-                    if let Some((header, payload)) = video_rx::read_keyframe_stream(&mut recv).await {
-                        let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                    match video_rx::read_keyframe_stream(&mut recv).await {
+                        Ok((header, payload)) => {
+                            let _ = rx_ev_tx.send(RxEvent::Keyframe { header, payload });
+                        }
+                        Err(Some(epoch)) if conn_c.close_reason().is_none() => {
+                            let _ = rx_ev_tx.send(RxEvent::RestartEpoch(Some(epoch)));
+                        }
+                        Err(_) => {}
                     }
                 }
                 STREAM_AUX => {
@@ -1448,6 +1466,8 @@ fn spawn_conn_tasks(
     });
 
     let frames = frame_q.clone();
+    let feedback = rx_ev_tx.clone();
+    frames.bind(feedback.clone());
     let audio = audio_tx.clone();
     let first_video = FirstVideo::default();
     let mut first = Some(first_video.received.clone());
@@ -1456,7 +1476,7 @@ fn spawn_conn_tasks(
         out_tx.clone(),
         Some(rx_ev_rx),
         move |f| {
-            let result = frames.push(f);
+            let result = frames.push(&feedback, f);
             if matches!(result, FramePush::Queued) && let Some(flag) = first.take() {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -1544,6 +1564,7 @@ async fn apply_referee_decision(
             let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
                 .then(|| PathId::from(prev_active));
             let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
+            let _ = tasks.rx_ev_tx.send(RxEvent::ExpectPathEpoch(u64::from(epoch)));
             let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
             let open_paths: Vec<_> = conn
                 .paths()
@@ -1644,8 +1665,6 @@ async fn run_session(
     // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
-    let key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
-    let key_decoded_tx = key_decoded_slot.clone();
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
@@ -1654,7 +1673,7 @@ async fn run_session(
         .spawn(move || {
             #[cfg(target_os = "android")]
             crate::audio::set_thread_nice(-4);
-            while let Some(d) = frame_q_rx.pop() {
+            while let Some((d, tx)) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1668,9 +1687,7 @@ async fn run_session(
                     d.header.host_us as i64,
                     &d.data,
                 );
-                if d.header.key
-                    && let Some(tx) = key_decoded_tx.lock().unwrap().as_ref()
-                {
+                if d.header.key {
                     let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
                 }
             }
@@ -1713,7 +1730,6 @@ async fn run_session(
         &cb,
         token,
     );
-    *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut seen_dpi = HashSet::new();
@@ -1794,7 +1810,7 @@ async fn run_session(
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
             LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
-                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch);
+                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch(None));
             }
             LoopEvent::Outbound(Some(msg)) => {
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
@@ -2188,14 +2204,14 @@ async fn run_session(
                     tasks.clip.on_offer(seq);
                 }
                 Msg::PathEpochAck { epoch, ok } => {
+                    let prev_active = referee.active_path();
+                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
                     if ok
                         && (epoch == referee.active_epoch()
                             || referee.trial_path().is_some_and(|(e, _)| e == epoch))
                     {
                         let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
                     }
-                    let prev_active = referee.active_path();
-                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
                     apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
                 }
                 _ => {}
@@ -2291,7 +2307,6 @@ async fn run_session(
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
-        *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
         referee = PathReferee::new(initial_path_id(&conn));
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
@@ -2534,6 +2549,8 @@ mod tests {
     #[test]
     fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
         let q = FrameQueue::new();
+        let (tx, _) = mpsc::unbounded_channel();
+        q.bind(tx.clone());
         let picture = |frame, key| Delivered {
             epoch: 0,
             header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
@@ -2542,15 +2559,15 @@ mod tests {
             frame,
         };
         for i in 0..8 {
-            assert!(matches!(q.push(picture(i, i == 0)), FramePush::Queued));
+            assert!(matches!(q.push(&tx, picture(i, i == 0)), FramePush::Queued));
         }
-        assert!(matches!(q.push(picture(8, false)), FramePush::DroppedPFrame));
-        assert!(matches!(q.push(picture(9, true)), FramePush::Queued));
-        assert_eq!(q.pop().unwrap().frame, 9);
-        assert!(matches!(q.push(picture(10, false)), FramePush::Queued));
+        assert!(matches!(q.push(&tx, picture(8, false)), FramePush::DroppedPFrame));
+        assert!(matches!(q.push(&tx, picture(9, true)), FramePush::Queued));
+        assert_eq!(q.pop().unwrap().0.frame, 9);
+        assert!(matches!(q.push(&tx, picture(10, false)), FramePush::Queued));
         q.close();
         assert!(q.pop().is_none());
-        assert!(matches!(q.push(picture(10, true)), FramePush::Closed));
+        assert!(matches!(q.push(&tx, picture(10, true)), FramePush::Closed));
     }
 
     #[test]
@@ -2858,6 +2875,8 @@ mod tests {
     #[test]
     fn takeover_clears_old_frames_without_closing_the_queue() {
         let queue = FrameQueue::new();
+        let (old, mut old_rx) = mpsc::unbounded_channel();
+        queue.bind(old.clone());
         let frame = |frame, key| Delivered {
             epoch: 0,
             header: rc_proto::proto::FrameHeader {
@@ -2867,12 +2886,21 @@ mod tests {
             complete_at: Instant::now(),
             frame,
         };
-        assert!(matches!(queue.push(frame(9, true)), FramePush::Queued));
-        assert!(matches!(queue.push(frame(10, false)), FramePush::Queued));
+        assert!(matches!(queue.push(&old, frame(9, true)), FramePush::Queued));
+        let (_, delayed) = queue.pop().unwrap();
+        assert!(matches!(queue.push(&old, frame(10, false)), FramePush::Queued));
         queue.clear();
         assert!(queue.inner.lock().unwrap().frames.is_empty());
-        assert!(matches!(queue.push(frame(0, true)), FramePush::Queued));
-        assert_eq!(queue.pop().unwrap().frame, 0);
+        let (new, mut new_rx) = mpsc::unbounded_channel();
+        queue.bind(new.clone());
+        assert!(matches!(queue.push(&new, frame(0, true)), FramePush::Queued));
+        assert!(matches!(queue.push(&old, frame(0, true)), FramePush::Closed));
+        delayed.send(RxEvent::KeyDecoded { epoch: 1, frame: 0 }).unwrap();
+        assert!(old_rx.try_recv().is_ok());
+        assert!(new_rx.try_recv().is_err());
+        let (picture, owner) = queue.pop().unwrap();
+        assert_eq!(picture.frame, 0);
+        assert!(owner.same_channel(&new));
     }
 
     #[test]

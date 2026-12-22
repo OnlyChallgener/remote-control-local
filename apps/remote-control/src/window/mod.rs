@@ -46,6 +46,7 @@ mod displays;
 pub(crate) mod game_mouse;
 mod input;
 mod notice;
+mod aspect;
 mod placement;
 mod proc;
 
@@ -206,6 +207,8 @@ const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
+const WM_APP_FIT_PICTURE: u32 = WM_APP + 10;
+pub(crate) use placement::request_picture_fit;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -219,6 +222,10 @@ struct ViewerProfile {
 pub(crate) struct WindowUi {
     pub(crate) boss_show: Cell<Option<(SHOW_WINDOW_CMD, bool)>>,
     pending_reveal: Cell<Option<(bool, bool)>>,
+    was_non_normal: Cell<bool>,
+    moving_window: Cell<bool>,
+    quiet_maximized: Cell<bool>,
+    normal_fit_box: Cell<Option<aspect::FitBox>>,
     pub(crate) start_fullscreen_after_boss: Cell<bool>,
 }
 
@@ -227,6 +234,10 @@ impl WindowUi {
         Self {
             boss_show: Cell::new(None),
             pending_reveal: Cell::new(None),
+            was_non_normal: Cell::new(false),
+            moving_window: Cell::new(false),
+            quiet_maximized: Cell::new(false),
+            normal_fit_box: Cell::new(None),
             start_fullscreen_after_boss: Cell::new(false),
         }
     }
@@ -700,14 +711,8 @@ impl WindowInstance {
             || value == self.window.load(Ordering::Acquire))
     }
 
-    pub(crate) fn wake_presentation(&self) {
-        let cb = self.resize_wake.lock().unwrap().clone();
-        if let Some(cb) = cb { cb(); }
-    }
-
     pub(crate) fn refresh_presentation_ui(&self) {
         cursor_state::invalidate_cursor(self);
-        crate::toolbar::refresh();
     }
 
     fn bind_sessions(&self, quality: Arc<crate::quality::QualitySession>, audio: Arc<crate::audio::config::AudioSession>) -> Result<()> {
@@ -876,8 +881,8 @@ mod instance_tests {
     }
 
     #[test]
-    fn local_scaling_menu_is_bound_to_its_real_picture_and_does_not_send_quality_commands() {
-        use crate::view_scale::{current, layout_for, menu_state, needs_redraw, published, request, unpublish, ViewMode::*};
+    fn presented_geometry_is_bound_to_its_own_window_and_does_not_send_quality_commands() {
+        use crate::view_scale::{current,layout_for,published,unpublish};
         let dir = std::env::temp_dir().join(format!("rc-view-scale-{}", iroh::SecretKey::generate().public().fmt_short()));
         std::fs::create_dir(&dir).unwrap();
         let (a, _state_a, mut wire) = open_observed(&dir, "scale-a");
@@ -890,53 +895,46 @@ mod instance_tests {
             }
         }
         let _cleanup = Cleanup(a.clone(), b.clone(), dir);
-        let source = (64, 48);
+        let source = (1920, 1080);
         let size = |pic| {
             let mut r = RECT::default();
             unsafe { GetClientRect(pic, &mut r).unwrap(); }
             (r.right as u32, r.bottom as u32)
         };
-        for h in [&a, &b] {
+        while wire.try_recv().is_ok() {} // startup is not a resize command
+        for h in [&a,&b] {
             h.with(|| {
-                assert!(!unsafe { IsWindowVisible(hwnd()) }.as_bool());
-                let client = size(h.picture());
-                assert!(client.0 >= source.0 && client.1 >= source.1);
-                assert_eq!(menu_state(hwnd()), (Fit, false));
-                let layout = layout_for(h.picture(), source, client);
-                published(h.picture(), layout);
-                assert_eq!(menu_state(hwnd()), (Fit, true));
-                assert_eq!(current(h.picture(), client), Some(layout));
+                let pic=h.picture();
+                let client=size(pic);
+                assert!(current(pic,client).is_none());
+                published(pic,layout_for(pic,source,client));
             });
         }
-        let barrier = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         a.with(|| {
-            let wakes = barrier.clone();
-            set_resize_wake(Arc::new(move || { wakes.fetch_add(1, Acquire); }));
-            let initial = crate::quality::choice();
-            while wire.try_recv().is_ok() {} // discard window startup events
-            let state = menu_state(hwnd());
-            assert_eq!(state, (Fit, true));
-            assert!(request(hwnd(), Native));
-            assert!(needs_redraw(a.picture()));
-            assert!(current(a.picture(), size(a.picture())).is_none());
-            assert!(!request(b.picture(), Fit)); // an HWND from a different real viewer
-            let layout = layout_for(a.picture(), source, size(a.picture()));
-            assert_eq!(layout.mode, Native);
-            published(a.picture(), layout);
-            assert!(!needs_redraw(a.picture()));
-            assert_eq!(menu_state(hwnd()), (Native, true));
-            let after = crate::quality::choice();
-            assert_eq!(initial, after);
-            assert!(matches!(wire.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
-            assert_eq!(barrier.load(Acquire), 1);
-        });
-        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true)));
-        a.with(|| {
+            let before=crate::quality::choice();
+            let client=size(a.picture());
+            assert!(current(b.picture(),client).is_none());
+            let _ = unsafe { SendMessageW(hwnd(),super::WM_APP_FIT_PICTURE,
+                Some(WPARAM(0)),Some(LPARAM(0))) };
+            let (w,h)=size(a.picture());
+            assert!((i64::from(w)*9-i64::from(h)*16).abs() <= 13, "ordinary picture {w}x{h}");
+            let original_size=(w,h);
+            let send_fit=|| unsafe { SendMessageW(hwnd(),super::WM_APP_FIT_PICTURE,Some(WPARAM(0)),Some(LPARAM(0))) };
+            send_fit();
+            assert_eq!(size(a.picture()), original_size, "no cumulative resize");
+            assert_eq!(before,crate::quality::choice());
+            while let Ok(v)=wire.try_recv() {
+                assert!(!matches!(v.msg,crate::proto::Msg::Quality(_)));
+            }
             unpublish(a.picture());
-            assert_eq!(menu_state(hwnd()), (Fit, false));
-            assert!(current(a.picture(), size(a.picture())).is_none());
+            assert!(current(a.picture(),client).is_none());
         });
-        b.with(|| assert_eq!(menu_state(hwnd()), (Fit, true)));
+        b.with(|| {
+            unsafe { SendMessageW(hwnd(),super::WM_APP_FIT_PICTURE,Some(WPARAM(0)),Some(LPARAM(0))); }
+            let client=size(b.picture());
+            published(b.picture(),layout_for(b.picture(),source,client));
+            assert!(current(b.picture(),client).is_some());
+        });
     }
 
     #[test]
