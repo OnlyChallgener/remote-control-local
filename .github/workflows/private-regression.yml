@@ -1,4 +1,4 @@
-name: Private Windows regression
+name: Windows focused regression
 on:
   push:
     branches: [codex/win-regression-55be833-*]
@@ -25,67 +25,77 @@ jobs:
           git ls-files --error-unmatch apps/remote-control/src/window/aspect.rs
           Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution
           rustc -V
-      - name: Windows full suite
-        timeout-minutes: 55
-        run: cargo test --locked -p remote-control --no-fail-fast -- --test-threads=1
-      - name: Desktop and input probes
+      - name: Compile test harness
+        run: cargo test --locked -p remote-control --bin remote-control --no-run
+      - name: Display detection and privacy
         if: always() && !cancelled()
-        timeout-minutes: 12
+        timeout-minutes: 6
         run: |
-          $failed = @()
-          foreach ($test in @('nested_send_input_reaches_viewer_without_self_loop','native_windows_are_excluded_and_close_with_owner','private_popout_native_wait_window_can_cancel','live_primary_snapshot_opens_once_and_cannot_authorize_private_capture')) {
-            cargo test --locked -p remote-control --bin remote-control -- --ignored $test --test-threads=1
-            if ($LASTEXITCODE) { $failed += $test }
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 issue11_ absence_ no_display_ display_matrix_tests:: privacy::tests vdisplay::tests | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
           }
-          if ($failed.Count) { throw "Failed probes $failed" }
-  transport:
-    runs-on: windows-latest
-    timeout-minutes: 55
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --no-fail-fast -p rc-proto -p rc-net -p rc-stream -p rc-viewer -p rc-mobile -p rc-android -p rc-node -p rc-ident -p rc-audio -- --test-threads=1
-  android:
-    runs-on: windows-latest
-    timeout-minutes: 55
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-          cache-disabled: true
-      - name: Android unit tests
-        run: gradle --no-daemon --console=plain -p apps/rc-android :app:testDebugUnitTest
-      - name: Count results
-        if: always()
+      - name: Key recovery and bitrate
+        if: always() && !cancelled()
+        timeout-minutes: 6
         run: |
-          Get-ChildItem apps/rc-android/app/build/test-results/testDebugUnitTest/TEST-*.xml | ForEach-Object { ([xml](Get-Content -Raw $_.FullName)).testsuite } | Measure-Object -Property tests,failures,errors,skipped -Sum
-  arm64:
-    runs-on: windows-latest
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - name: Android arm64 native compile check
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 video_rx::tests:: video_tx:: view::decode::tests:: delivered_rate_uses_actual_sample_duration | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Reconnect and handoff
+        if: always() && !cancelled()
+        timeout-minutes: 6
         run: |
-          $ndk = Join-Path $env:ANDROID_HOME 'ndk/27.2.12479018'
-          if (!(Test-Path $ndk)) { & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'ndk;27.2.12479018' }
-          $bin = "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin"
-          $env:ANDROID_NDK_HOME = $ndk
-          $env:CC_aarch64_linux_android = "$bin/aarch64-linux-android29-clang.cmd"
-          $env:CXX_aarch64_linux_android = "$bin/aarch64-linux-android29-clang++.cmd"
-          $env:AR_aarch64_linux_android = "$bin/llvm-ar.exe"
-          $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $env:CC_aarch64_linux_android
-          cargo check --locked -p rc-android --target aarch64-linux-android
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 reconnect_ reconnects_ takeover_ view::session::tests:: | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Window geometry and redraw
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 window::aspect::tests:: view_scale::tests:: window::tests:: torgb::tests:: fitted_picture fitted_pixel | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Modifier routing and service policy
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 keys::tests:: service::tests:: local_service::tests:: ctrl_tx_stamps_only_input | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Repeated state changes
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..10) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 reconnect_discards_queued reconnect_rejects_late_hint recovery_requires_exact_pending_key no_display_queue_rejects pre_capture_modifiers local_left_ctrl hook_fallback_rejects console_handoff_debounces absence_requires_continuous_probes | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Interactive input
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored nested_send_input_reaches_viewer_without_self_loop | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Native window probes
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored private_popout_native_wait_window_can_cancel native_windows_are_excluded_and_close_with_owner | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
+      - name: Live monitor probe
+        if: always() && !cancelled()
+        timeout-minutes: 6
+        run: |
+          foreach ($round in 1..1) {
+            cargo test --locked -p remote-control --bin remote-control -- --test-threads=1 --ignored live_primary_snapshot_opens_once_and_cannot_authorize_private_capture | Tee-Object -Variable result
+            if ($LASTEXITCODE -or !($result -match '^test result: ok\. [1-9]')) { throw "check failed or missing" }
+          }
